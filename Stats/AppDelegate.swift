@@ -59,8 +59,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     
     private var startTS: Date?
     private var launchStart: Date?
-    
+    private var keyMonitors: [Any] = []
+
     static func main() {
+        #if DEBUG
+        if CommandLine.arguments == [CommandLine.arguments[0], "--register-local-login"] {
+            do {
+                if try LaunchAtLogin.registerLocalInstall() {
+                    print("Start at login is enabled for \(Bundle.main.bundlePath)")
+                    exit(0)
+                }
+                print("Check g-stats in System Settings → General → Login Items & Extensions.")
+            } catch {
+                print("Could not register g-stats at login: \(error.localizedDescription)")
+            }
+            exit(1)
+        }
+        #endif
         let launchStart = Date()
         let app = NSApplication.shared
         let delegate = AppDelegate()
@@ -76,10 +91,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         self.parseArguments()
         self.parseVersion()
         SMCHelper.shared.checkForUpdate()
+        // Before the readers start, so they know whether anyone can see their results.
+        ScreenPresence.start()
         self.setup {
+            ComputeBar.shared.install()
             modules.reversed().forEach{ $0.mount() }
             self.modulesMounted = true
             self.showSettingsIfNoActiveWidgets()
+            self.ensureSettingsWindow().open(module: "Dashboard")
+            #if DEBUG
+            DispatchQueue.main.async { self.reportHILReadiness() }
+            #endif
         }
         self.defaultValues()
         self.icon()
@@ -90,26 +112,131 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         NotificationCenter.default.addObserver(self, selector: #selector(handleRemoteUpdate), name: .remoteUpdate, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handlePopupVisibility), name: .popupVisibilityChanged, object: nil)
         
-        NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            self?.handleKeyEvent(event)
-        }
-        NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            self?.handleKeyEvent(event)
-            return event
-        }
+        NotificationCenter.default.addObserver(self, selector: #selector(updateKeyMonitors), name: .keyboardShortcutsChanged, object: nil)
+        self.updateKeyMonitors()
+        self.observeDockIconWindows()
         
         info("Stats started in \((startingPoint.timeIntervalSinceNow * -1).rounded(toPlaces: 4)) seconds")
         self.startTS = Date()
     }
+
+    #if DEBUG
+    private func reportHILReadiness(attempt: Int = 0, didOpenCompute: Bool = false) {
+        let args = CommandLine.arguments
+        func argument(_ flag: String) -> String? {
+            guard let index = args.firstIndex(of: flag), args.indices.contains(index + 1) else { return nil }
+            return args[index + 1]
+        }
+        guard let receipt = argument("--hil-receipt"),
+              let launch = Bundle.main.object(forInfoDictionaryKey: "GStatsHILLaunch") as? String,
+              let source = Bundle.main.object(forInfoDictionaryKey: "GStatsHILSource") as? String else { return }
+
+        var page = ""
+        var controls: [String] = []
+        if argument("--hil-page") == "Compute popup" {
+            let compute = ComputeBar.shared
+            var opened = didOpenCompute
+            if !opened, compute.canOpenPopupForHIL {
+                compute.openPopup(page: "CPU")
+                opened = true
+            }
+            (page, controls) = compute.hilPopupSnapshot()
+            if page.isEmpty, attempt < 40 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    self.reportHILReadiness(attempt: attempt + 1, didOpenCompute: opened)
+                }
+                return
+            }
+        } else if let requested = argument("--hil-page"), requested.hasSuffix(" popup"),
+                  let module = modules.first(where: { "\($0.config.name) popup" == requested && $0.enabled }) {
+            var opened = didOpenCompute
+            if !opened {
+                opened = module.menuBar.clickForPopup()
+            }
+            if let window = NSApp.windows.first(where: { $0 is PopupWindow && $0.title == module.config.name && $0.isVisible }),
+               let content = window.contentView {
+                content.layoutSubtreeIfNeeded()
+                let visibleBounds = content.convert(content.bounds, to: nil)
+                func labeledControls(in view: NSView) -> [String] {
+                    guard !view.isHidden, view.convert(view.bounds, to: nil).intersects(visibleBounds) else { return [] }
+                    if let control = view as? NSControl, let label = control.accessibilityLabel() {
+                        return [label]
+                    }
+                    return view.subviews.flatMap(labeledControls(in:))
+                }
+                (page, controls) = (requested, labeledControls(in: content))
+            }
+            if page.isEmpty, attempt < 40 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    self.reportHILReadiness(attempt: attempt + 1, didOpenCompute: opened)
+                }
+                return
+            }
+        } else if let requested = argument("--hil-page"), !requested.isEmpty {
+            let settings = self.ensureSettingsWindow()
+            settings.open(module: requested)
+            (page, controls) = settings.hilSnapshot()
+        }
+
+        let payload: [String: Any] = [
+            "launch": launch, "source": source, "pid": ProcessInfo.processInfo.processIdentifier,
+            "bundle": Bundle.main.bundleURL.resolvingSymlinksInPath().path,
+            "page": page, "controls": controls
+        ]
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: URL(fileURLWithPath: receipt), options: .atomic)
+        } catch {
+            print("HIL readiness receipt failed: \(error.localizedDescription)")
+        }
+    }
+    #endif
     
     func applicationWillTerminate(_ aNotification: Notification) {
+        ComputeBar.shared.remove()
         modules.forEach{ $0.terminate() }
         DB.shared.flush()
         SystemStats.shared.terminate()
     }
     
-    func applicationDidUpdate(_ notification: Notification) {
-        self.updateDockIcon()
+    /// Key events are monitored only while some popup has a keyboard shortcut. Without one, the
+    /// global monitor would wake the app on every keystroke in every application for nothing.
+    @objc private func updateKeyMonitors() {
+        let needed = modules.contains { !$0.popupKeyboardShortcut.isEmpty }
+        guard needed == self.keyMonitors.isEmpty else { return }
+        guard needed else {
+            self.keyMonitors.forEach { NSEvent.removeMonitor($0) }
+            self.keyMonitors = []
+            return
+        }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            self?.handleKeyEvent(event)
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            self?.handleKeyEvent(event)
+            return event
+        }
+        self.keyMonitors = [global, local].compactMap { $0 }
+    }
+    
+    /// The dock icon depends only on which windows exist, so it is re-checked when one of them changes.
+    private func observeDockIconWindows() {
+        let names: [Notification.Name] = [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.willCloseNotification
+        ]
+        names.forEach {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowStateChanged), name: $0, object: nil)
+        }
+    }
+    
+    @objc private func windowStateChanged(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window.canBecomeMain else { return }
+        // a closing window is still visible while its notification is delivered
+        DispatchQueue.main.async { self.updateDockIcon() }
     }
     
     internal func updateDockIcon() {
@@ -215,6 +342,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         self.clickInNotification = true
         
+#if !SYSTEM_MANAGER_HOST
         if let uri = response.notification.request.content.userInfo["url"] as? String {
             debug("Downloading new version of app...")
             if let url = URL(string: uri) {
@@ -227,6 +355,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 })
             }
         }
+#endif
         
         completionHandler()
     }

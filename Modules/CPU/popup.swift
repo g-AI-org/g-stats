@@ -75,10 +75,17 @@ internal class Popup: PopupWrapper {
     private var pCoresColorView: NSView? = nil
     private var sCoresColorView: NSView? = nil
     
-    private var chartPrefSection: PreferencesSection? = nil
-    private var sliderView: NSView? = nil
-    
-    private var lineChart: LineChartView? = nil
+    private var usageHistory: CPUUsageHistoryView?
+    private var usageHistoryBox: NSView?
+    private var stockCharts: NSStackView?
+    private var stockLineChart: LineChartView?
+    private var historyInput: NSStackView?
+    private var historyMetric: ComputeMetric { isARM ? .cpuHistory : .usage }
+    var needsPowerHistory: Bool { self.historyMetric == .power }
+    private var showStockCharts: Bool {
+        get { Store.shared.bool(key: "CPU_popup_stockCharts", defaultValue: false) }
+        set { Store.shared.set(key: "CPU_popup_stockCharts", value: newValue) }
+    }
     private var columnChart: ColumnChartView? = nil
     private var circle: PieChartView? = nil
     private var temperatureCircle: PieChartView? = nil
@@ -93,9 +100,6 @@ internal class Popup: PopupWrapper {
     
     private var processes: ProcessesView? = nil
     private var maxFreq: Double = 0
-    private var lineChartHistory: Int = 180
-    private var lineChartScale: Scale = .none
-    private var lineChartFixedScale: Double = 1
     
     private var systemColorState: SColor = .secondRed
     private var systemColor: NSColor { self.systemColorState.additional as? NSColor ?? NSColor.systemRed }
@@ -103,8 +107,6 @@ internal class Popup: PopupWrapper {
     private var userColor: NSColor { self.userColorState.additional as? NSColor ?? NSColor.systemBlue }
     private var idleColorState: SColor = .lightGray
     private var idleColor: NSColor { self.idleColorState.additional as? NSColor ?? NSColor.lightGray }
-    private var chartColorState: SColor = .systemAccent
-    private var chartColor: NSColor { self.chartColorState.additional as? NSColor ?? NSColor.systemBlue }
     private var eCoresColorState: SColor = .teal
     private var eCoresColor: NSColor { self.eCoresColorState.additional as? NSColor ?? NSColor.systemTeal }
     private var pCoresColorState: SColor = .indigo
@@ -143,13 +145,9 @@ internal class Popup: PopupWrapper {
         self.systemColorState = SColor.fromString(Store.shared.string(key: "\(self.title)_systemColor", defaultValue: self.systemColorState.key))
         self.userColorState = SColor.fromString(Store.shared.string(key: "\(self.title)_userColor", defaultValue: self.userColorState.key))
         self.idleColorState = SColor.fromString(Store.shared.string(key: "\(self.title)_idleColor", defaultValue: self.idleColorState.key))
-        self.chartColorState = SColor.fromString(Store.shared.string(key: "\(self.title)_chartColor", defaultValue: self.chartColorState.key))
         self.eCoresColorState = SColor.fromString(Store.shared.string(key: "\(self.title)_eCoresColor", defaultValue: self.eCoresColorState.key))
         self.pCoresColorState = SColor.fromString(Store.shared.string(key: "\(self.title)_pCoresColor", defaultValue: self.pCoresColorState.key))
         self.sCoresColorState = SColor.fromString(Store.shared.string(key: "\(self.title)_sCoresColor", defaultValue: self.sCoresColorState.key))
-        self.lineChartHistory = Store.shared.int(key: "\(self.title)_lineChartHistory", defaultValue: self.lineChartHistory)
-        self.lineChartScale = Scale.fromString(Store.shared.string(key: "\(self.title)_lineChartScale", defaultValue: self.lineChartScale.key))
-        self.lineChartFixedScale = Double(Store.shared.int(key: "\(self.title)_lineChartFixedScale", defaultValue: 100)) / 100
         
         self.addArrangedSubview(self.initDashboard())
         self.addArrangedSubview(self.initChart())
@@ -165,7 +163,7 @@ internal class Popup: PopupWrapper {
     }
     
     public override func updateLayer() {
-        self.lineChart?.display()
+        self.usageHistory?.needsDisplay = true
     }
     
     public override func appear() {
@@ -179,6 +177,7 @@ internal class Popup: PopupWrapper {
     
     public override func disappear() {
         self.processes?.setLock(false)
+        self.usageHistory?.clearHover()
     }
     
     private func recalculateHeight() {
@@ -234,52 +233,95 @@ internal class Popup: PopupWrapper {
         view.orientation = .vertical
         view.spacing = Constants.Popup.spacing
         
-        let separator = separatorView(localizedString("Usage history"), origin: NSPoint(x: 0, y: 0), width: self.frame.width)
-        
-        let lineChartContainer: NSView = {
-            let box: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 70))
-            box.heightAnchor.constraint(equalToConstant: box.frame.height).isActive = true
-            box.wantsLayer = true
-            box.layer?.backgroundColor = NSColor.lightGray.withAlphaComponent(0.1).cgColor
-            box.layer?.cornerRadius = Constants.Popup.radius
-            
-            let chartFrame = NSRect(x: 1, y: 0, width: box.frame.width - 2, height: box.frame.height)
-            self.lineChart = LineChartView(frame: chartFrame, num: self.lineChartHistory, scale: self.lineChartScale, fixedScale: self.lineChartFixedScale)
-            self.lineChart?.setColor(self.chartColor)
-            box.addSubview(self.lineChart!)
-            
-            return box
-        }()
-        
+        let secondsField = NSTextField(string: "\(ComputeHistory.seconds)")
+        secondsField.controlSize = .small
+        secondsField.font = .systemFont(ofSize: 11)
+        secondsField.alignment = .right
+        secondsField.target = self
+        secondsField.action = #selector(self.changeHistoryDuration(_:))
+        secondsField.cell?.sendsActionOnEndEditing = true
+        secondsField.widthAnchor.constraint(equalToConstant: 42).isActive = true
+        secondsField.setAccessibilityLabel(localizedString("History duration in seconds"))
+        secondsField.toolTip = localizedString("Set both Compute streamgraphs’ time window in seconds (1–600).")
+
+        let units = NSTextField(labelWithString: localizedString("s"))
+        units.font = .systemFont(ofSize: 11)
+        units.textColor = .secondaryLabelColor
+        let historyInput = NSStackView(views: [secondsField, units])
+        historyInput.alignment = .centerY
+        historyInput.spacing = 3
+        self.historyInput = historyInput
+
+        let separator = separatorView(localizedString("History"), width: self.frame.width, leadingAccessory: historyInput)
         view.addArrangedSubview(separator)
-        view.addArrangedSubview(lineChartContainer)
-        
+
+        let chartArea = NSView(frame: NSRect(
+            x: 0, y: 0, width: self.frame.width,
+            height: self.chartHeight - Constants.Popup.separatorHeight - Constants.Popup.spacing
+        ))
+        chartArea.heightAnchor.constraint(equalToConstant: chartArea.frame.height).isActive = true
+
+        let historyBox = self.chartBox(height: chartArea.bounds.height)
+        let history = CPUUsageHistoryView(frame: historyBox.bounds, duration: TimeInterval(ComputeHistory.seconds))
+        history.autoresizingMask = [.width, .height]
+        historyBox.addSubview(history)
+        self.usageHistoryBox = historyBox
+        self.usageHistory = history
+        history.setMetric(self.historyMetric)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.refreshHistoryMetric),
+                                               name: .computeModeChanged, object: nil)
+        chartArea.addSubview(historyBox)
+
+        let stock = NSStackView(frame: chartArea.bounds)
+        stock.orientation = .vertical
+        stock.spacing = Constants.Popup.spacing
+        let lineBox = self.chartBox(height: 70)
+        let oldDuration = Store.shared.int(key: "CPU_lineChartHistory", defaultValue: 180)
+        let scale = Scale.fromString(Store.shared.string(key: "CPU_lineChartScale", defaultValue: Scale.none.key))
+        let fixedScale = Double(Store.shared.int(key: "CPU_lineChartFixedScale", defaultValue: 100)) / 100
+        let colorKey = Store.shared.string(key: "CPU_chartColor", defaultValue: SColor.systemAccent.key)
+        let line = LineChartView(frame: lineBox.bounds.insetBy(dx: 1, dy: 0), num: oldDuration,
+                                 color: SColor.fromString(colorKey).additional as? NSColor ?? .controlAccentColor,
+                                 scale: scale, fixedScale: fixedScale)
+        self.stockLineChart = line
+        lineBox.addSubview(line)
+        stock.addArrangedSubview(lineBox)
+
         if let cores = SystemKit.shared.device.info.cpu?.logicalCores {
-            let barChartContainer: NSView = {
-                let box: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 50))
-                box.heightAnchor.constraint(equalToConstant: box.frame.height).isActive = true
-                box.wantsLayer = true
-                box.layer?.backgroundColor = NSColor.lightGray.withAlphaComponent(0.1).cgColor
-                box.layer?.cornerRadius = 3
-                
-                let chart = ColumnChartView(frame: NSRect(
-                    x: Constants.Popup.spacing,
-                    y: Constants.Popup.spacing,
-                    width: view.frame.width - (Constants.Popup.spacing*2),
-                    height: box.frame.height - (Constants.Popup.spacing*2)
-                ), num: Int(cores))
-                self.columnChart = chart
-                
-                box.addSubview(chart)
-                
-                return box
-            }()
-            view.addArrangedSubview(barChartContainer)
+            let barBox = self.chartBox(height: 50)
+            let chart = ColumnChartView(frame: barBox.bounds.insetBy(dx: Constants.Popup.spacing, dy: Constants.Popup.spacing), num: Int(cores))
+            self.columnChart = chart
+            barBox.addSubview(chart)
+            stock.addArrangedSubview(barBox)
         }
-        
+        self.stockCharts = stock
+        chartArea.addSubview(stock)
+        view.addArrangedSubview(chartArea)
+        self.refreshHistoryStyle()
+
         return view
     }
     
+    private func chartBox(height: CGFloat) -> NSView {
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: height))
+        box.heightAnchor.constraint(equalToConstant: height).isActive = true
+        box.wantsLayer = true
+        box.layer?.backgroundColor = NSColor.lightGray.withAlphaComponent(0.1).cgColor
+        box.layer?.cornerRadius = Constants.Popup.radius
+        return box
+    }
+
+    private func refreshHistoryStyle() {
+        let stock = self.showStockCharts && self.historyMetric == .usage
+        self.usageHistoryBox?.isHidden = stock
+        self.stockCharts?.isHidden = !stock
+        self.historyInput?.isHidden = stock
+        if stock {
+            self.usageHistory?.clearHover()
+            self.replay(self.loadCache, render: self.renderLoad)
+        }
+    }
+
     private func initDetails() -> NSView {
         let view: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: self.detailsHeight))
         view.heightAnchor.constraint(equalToConstant: view.bounds.height).isActive = true
@@ -390,7 +432,14 @@ internal class Popup: PopupWrapper {
     
     public func loadCallback(_ value: CPU_Load) {
         self.apply(value, to: self.loadCache, render: self.renderLoad)
-        self.lineChart?.addValue(value.totalUsage)
+        self.stockLineChart?.addValue(value.totalUsage)
+        let time = ProcessInfo.processInfo.systemUptime
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let count = value.usagePerCore.count
+            let types = self.coreTypes(count: count)
+            self.usageHistory?.record(value.usagePerCore, at: time, colors: self.coreColors(types), types: types)
+        }
     }
     
     private func renderLoad(_ value: CPU_Load) {
@@ -417,24 +466,33 @@ internal class Popup: PopupWrapper {
             field.stringValue = "\(Int(usage * 100))%"
         }
         
-        var usagePerCore: [ColorValue] = []
-        if let cores = SystemKit.shared.device.info.cpu?.cores, !cores.isEmpty {
-            for i in 0..<value.usagePerCore.count {
-                let core = cores.first(where: { $0.id == i })
-                let color = core?.type == .efficiency ? self.eCoresColor : core?.type == .super ? self.sCoresColor : self.pCoresColor
-                usagePerCore.append(ColorValue(value.usagePerCore[i], color: color))
-            }
-        } else {
-            for i in 0..<value.usagePerCore.count {
-                usagePerCore.append(ColorValue(value.usagePerCore[i], color: NSColor.systemBlue))
-            }
+        if self.showStockCharts {
+            let usagePerCore = zip(value.usagePerCore, self.coreColors(self.coreTypes(count: value.usagePerCore.count)))
+                .map { ColorValue($0.0, color: $0.1) }
+            self.columnChart?.setValues(usagePerCore)
+            self.columnChart?.display()
+            self.stockLineChart?.display()
         }
-        self.columnChart?.setValues(usagePerCore)
-        self.columnChart?.display()
         
-        self.lineChart?.display()
+        self.usageHistory?.needsDisplay = true
     }
     
+    private func coreTypes(count: Int) -> [coreType] {
+        let cores = SystemKit.shared.device.info.cpu?.cores ?? []
+        return (0..<count).map { index in cores.first { $0.id == index }?.type ?? .unknown }
+    }
+
+    private func coreColors(_ types: [coreType]) -> [NSColor] {
+        types.map { type in
+            switch type {
+            case .efficiency: return self.eCoresColor
+            case .performance: return self.pCoresColor
+            case .super: return self.sCoresColor
+            case .unknown: return .systemBlue
+            }
+        }
+    }
+
     public func temperatureCallback(_ value: Double?) {
         guard let value else { return }
         self.apply(value, to: self.temperatureCache, render: self.renderTemperature)
@@ -591,32 +649,14 @@ internal class Popup: PopupWrapper {
             ))
         ]))
         
-        self.sliderView = sliderView(
-            action: #selector(self.toggleLineChartFixedScale),
-            value: Int(self.lineChartFixedScale * 100),
-            initialValue: "\(Int(self.lineChartFixedScale * 100)) %"
-        )
-        self.chartPrefSection = PreferencesSection([
-            PreferencesRow(localizedString("Chart color"), component: colorSelectView(
-                action: #selector(self.toggleChartColor),
-                items: SColor.allColors,
-                selected: self.chartColorState.key
-            )),
-            PreferencesRow(localizedString("Chart history"), component: selectView(
-                action: #selector(self.toggleLineChartHistory),
-                items: LineChartHistory,
-                selected: "\(self.lineChartHistory)"
-            )),
-            PreferencesRow(localizedString("Main chart scaling"), component: selectView(
-                action: #selector(self.toggleLineChartScale),
-                items: Scale.allCases,
-                selected: self.lineChartScale.key
-            )),
-            PreferencesRow(localizedString("Scale value"), component: self.sliderView!)
-        ])
-        view.addArrangedSubview(self.chartPrefSection!)
-        self.chartPrefSection?.setRowVisibility(3, newState: self.lineChartScale == .fixed)
-        
+        view.addArrangedSubview(PreferencesSection([
+            PreferencesRow(
+                localizedString("Use stock CPU charts"),
+                localizedString("Shows the original usage line chart and per-core bars."),
+                component: switchView(action: #selector(self.toggleStockCharts(_:)), state: self.showStockCharts)
+            )
+        ]))
+
         return view
     }
     
@@ -637,14 +677,6 @@ internal class Popup: PopupWrapper {
         self.idleColorState = SColor.fromString(key, defaultValue: self.idleColorState)
         Store.shared.set(key: "\(self.title)_idleColor", value: self.idleColorState.key)
         self.idleColorView?.layer?.backgroundColor = (self.idleColorState.additional as? NSColor)?.cgColor
-    }
-    @objc private func toggleChartColor(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        self.chartColorState = SColor.fromString(key, defaultValue: self.chartColorState)
-        Store.shared.set(key: "\(self.title)_chartColor", value: self.chartColorState.key)
-        if let color = self.chartColorState.additional as? NSColor {
-            self.lineChart?.setColor(color)
-        }
     }
     @objc private func toggleECoresColor(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
@@ -673,30 +705,203 @@ internal class Popup: PopupWrapper {
             self.sCoresFreqColorView?.layer?.backgroundColor = color.cgColor
         }
     }
-    @objc private func toggleLineChartHistory(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String, let value = Int(key) else { return }
-        self.lineChartHistory = value
-        Store.shared.set(key: "\(self.title)_lineChartHistory", value: value)
-        self.lineChart?.reinit(self.lineChartHistory)
+    @objc private func toggleStockCharts(_ sender: NSControl) {
+        self.showStockCharts = controlState(sender)
+        self.refreshHistoryStyle()
+        NotificationCenter.default.post(name: .computeModeChanged, object: nil)
     }
-    @objc private func toggleLineChartScale(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String,
-              let value = Scale.allCases.first(where: { $0.key == key }) else { return }
-        self.chartPrefSection?.setRowVisibility(3, newState: value == .fixed)
-        self.lineChartScale = value
-        self.lineChart?.setScale(self.lineChartScale, fixedScale: self.lineChartFixedScale)
-        Store.shared.set(key: "\(self.title)_lineChartScale", value: key)
-        self.display()
+
+    @objc private func refreshHistoryMetric() {
+        self.usageHistory?.setMetric(self.historyMetric)
+        self.refreshHistoryStyle()
     }
-    @objc private func toggleLineChartFixedScale(_ sender: NSSlider) {
-        let value = Int(sender.doubleValue)
-        
-        if let field = self.sliderView?.subviews.first(where: { $0 is NSTextField }), let view = field as? NSTextField {
-            view.stringValue = "\(value) %"
+
+    func recordPowerHistory(_ sample: ComputePowerSample?, at time: TimeInterval,
+                            utilization: [ComputePowerBand: Double]) {
+        self.usageHistory?.recordPower(sample, at: time, utilization: utilization)
+    }
+
+    @objc private func changeHistoryDuration(_ sender: NSTextField) {
+        let input = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let duration = Int(input), ComputeHistory.range.contains(duration) {
+            ComputeHistory.seconds = duration
+            self.usageHistory?.setDuration(TimeInterval(duration))
+        } else {
+            NSSound.beep()
         }
-        
-        self.lineChartFixedScale = sender.doubleValue / 100
-        self.lineChart?.setScale(self.lineChartScale, fixedScale: self.lineChartFixedScale)
-        Store.shared.set(key: "\(self.title)_lineChartFixedScale", value: value)
+        sender.stringValue = "\(ComputeHistory.seconds)"
     }
+}
+
+private final class CPUUsageHistoryView: NSView {
+    private var graph: Streamgraph
+    private var powerGraph: Streamgraph
+    private var powerColors: [NSColor] = []
+    private var powerIsEstimated = false
+    private var metric: ComputeMetric = .usage
+    private var colors: [NSColor] = []
+    private var coreTypes: [coreType] = []
+    private var coreLabels: [String] = []
+    private var cursor: CGPoint?
+
+    init(frame: NSRect, duration: TimeInterval) {
+        self.graph = Streamgraph(duration: duration)
+        self.powerGraph = Streamgraph(duration: duration)
+        super.init(frame: frame)
+        self.setAccessibilityLabel(localizedString("Per-core CPU usage history"))
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func record(_ usage: [Double], at time: TimeInterval, colors: [NSColor], types: [coreType]) {
+        guard !usage.isEmpty else { return }
+        self.setCoreTypes(types)
+        self.colors = colors
+        self.graph.record(usage.map { $0.isFinite ? min(1, max(0, $0)) : nil }, at: time)
+        if self.window?.isVisible == true {
+            self.needsDisplay = true
+        }
+    }
+
+    func setDuration(_ duration: TimeInterval) {
+        self.graph.setDuration(duration)
+        self.powerGraph.setDuration(duration)
+        self.needsDisplay = true
+    }
+
+    func recordPower(_ sample: ComputePowerSample?, at time: TimeInterval, utilization: [ComputePowerBand: Double]) {
+        let bands = ComputePowerBand.cpuBands
+        self.powerGraph.record(bands.map { $0.watts(in: sample) }, at: time, colorValues: bands.map { utilization[$0] })
+        self.powerColors = bands.map { $0.color.additional as? NSColor ?? .controlAccentColor }
+        if let sample { self.powerIsEstimated = sample.cpuPowerIsEstimated }
+        if self.metric == .power && self.window?.isVisible == true { self.needsDisplay = true }
+    }
+
+    func setMetric(_ metric: ComputeMetric) {
+        guard metric != self.metric else { return }
+        self.metric = metric
+        self.setAccessibilityLabel(localizedString(metric == .power ? "CPU power history by core type" : "Per-core CPU usage history"))
+        self.clearHover()
+    }
+
+    private func setCoreTypes(_ types: [coreType]) {
+        guard self.coreTypes != types else { return }
+        self.graph.clear()
+        self.coreTypes = types
+        var counts: [coreType: Int] = [:]
+        self.coreLabels = types.map { type in
+            counts[type, default: 0] += 1
+            let letter: String
+            switch type {
+            case .efficiency: letter = "E"
+            case .performance: letter = "P"
+            case .super: letter = "S"
+            case .unknown: letter = "C"
+            }
+            return "\(localizedString("CPU")) \(letter)\(counts[type, default: 0])"
+        }
+    }
+
+    override func updateTrackingAreas() {
+        self.trackingAreas.forEach { self.removeTrackingArea($0) }
+        self.addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.activeAlways, .mouseEnteredAndExited, .mouseMoved, .inVisibleRect],
+            owner: self, userInfo: nil
+        ))
+        super.updateTrackingAreas()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        self.mouseMoved(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        self.cursor = self.convert(event.locationInWindow, from: nil)
+        self.needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        self.clearHover()
+    }
+
+    func clearHover() {
+        self.cursor = nil
+        self.needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let inset = self.bounds.insetBy(dx: Constants.Popup.spacing, dy: Constants.Popup.spacing)
+        let plot = NSRect(
+            x: inset.minX,
+            y: inset.minY,
+            width: inset.width,
+            height: max(1, inset.height - 14)
+        )
+        let isPower = self.metric == .power
+        let graph = isPower ? self.powerGraph : self.graph
+        let colors = isPower ? self.powerColors : self.colors
+        if isPower && !graph.latest.contains(where: { $0 != nil }) {
+            let label = localizedString("CPU power data unavailable") as NSString
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor
+            ]
+            let size = label.size(withAttributes: attributes)
+            label.draw(at: CGPoint(x: plot.midX - size.width / 2, y: plot.midY - size.height / 2), withAttributes: attributes)
+            return
+        }
+        graph.draw(in: plot, colors: colors, maximum: max(0.5, graph.peak * 1.1),
+                        separatesBands: true, cursor: self.cursor,
+                        valueColor: { _, usage, baseColor in Streamgraph.utilizationColor(usage, basedOn: baseColor) },
+                        tooltip: { band, age, value in
+            let time = String(format: "T-%02d", Int(age.rounded()))
+            if isPower {
+                let watts = String(format: "%.2f", locale: Locale.current, value)
+                let prefix = self.powerIsEstimated ? "≈" : ""
+                return (ComputePowerBand.cpuBands[band].label, "\(time): \(prefix)\(watts) W")
+            }
+            let percent = String(format: "%.1f%%", locale: Locale.current, value * 100)
+            return (self.coreLabels[band], "\(time): \(percent)")
+        })
+
+        self.drawUsageLegend(in: inset, baseColor: colors.first ?? .controlAccentColor)
+    }
+
+    private func drawUsageLegend(in area: NSRect, baseColor: NSColor) {
+        let font = NSFont.systemFont(ofSize: 9)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        let usage = localizedString("Usage") as NSString
+        let zero = "0%" as NSString
+        let full = "100%" as NSString
+        let usageSize = usage.size(withAttributes: attributes)
+        let zeroSize = zero.size(withAttributes: attributes)
+        let fullSize = full.size(withAttributes: attributes)
+        let swatchWidth: CGFloat = 36
+        let gap: CGFloat = 4
+        let totalWidth = usageSize.width + gap + zeroSize.width + gap + swatchWidth + gap + fullSize.width
+        var x = area.maxX - totalWidth
+        let textY = area.maxY - font.ascender - 1
+
+        usage.draw(at: CGPoint(x: x, y: textY), withAttributes: attributes)
+        x += usageSize.width + gap
+        zero.draw(at: CGPoint(x: x, y: textY), withAttributes: attributes)
+        x += zeroSize.width + gap
+
+        let swatch = NSBezierPath(roundedRect: NSRect(x: x, y: textY + 2, width: swatchWidth, height: 6), xRadius: 2, yRadius: 2)
+        if let gradient = NSGradient(colors: [Streamgraph.utilizationColor(0, basedOn: baseColor), baseColor]) {
+            gradient.draw(in: swatch, angle: 0)
+        }
+        NSColor.separatorColor.setStroke()
+        swatch.lineWidth = 0.5
+        swatch.stroke()
+        x += swatchWidth + gap
+        full.draw(at: CGPoint(x: x, y: textY), withAttributes: attributes)
+    }
+
 }

@@ -45,76 +45,124 @@ let kIOATASMARTInterfaceID = CFUUIDGetConstantUUIDWithBytes(nil,
                                                             0x93, 0x5A, 0x76, 0xB2
 )
 
-internal class CapacityReader: Reader<Disks> {
-    internal var list: Disks = Disks()
-    
-    private var purgableSpace: [URL: (Date, Int64)] = [:]
-    
-    public override func read() {
-        let keys: [URLResourceKey] = [.volumeNameKey]
-        let removableState = Store.shared.bool(key: "Disk_removable", defaultValue: false)
-        guard let paths = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) else {
-            return
+/// The mounted volumes with their drive details and block storage drivers.
+///
+/// Finding them takes a Disk Arbitration round trip and an IOKit search per volume, so the list is
+/// rebuilt only when a volume mounts, unmounts or is renamed, when the removable-drives setting
+/// changes, or once a minute as a safety net. Each tick then reads only free space and I/O counters.
+internal final class Volumes {
+    /// Owns its driver handle, so a reader still holding the entry can use it after the list is rebuilt.
+    final class Entry {
+        let url: URL
+        let details: drive
+        let driver: io_registry_entry_t
+        let driverID: UInt64
+
+        init(url: URL, details: drive, driver: io_registry_entry_t, driverID: UInt64) {
+            self.url = url
+            self.details = details
+            self.driver = driver
+            self.driverID = driverID
         }
-        
-        guard let session = DASessionCreate(kCFAllocatorDefault) else {
-            error("cannot create main DASessionCreate()", log: self.log)
-            return
+
+        deinit {
+            if self.driver != 0 { IOObjectRelease(self.driver) }
         }
-        
-        var active: [String] = []
-        for url in paths {
-            if url.pathComponents.count == 1 || (url.pathComponents.count > 1 && url.pathComponents[1] == "Volumes") {
-                if let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) {
-                    if let diskName = DADiskGetBSDName(disk) {
-                        let BSDName: String = String(cString: diskName)
-                        active.append(BSDName)
-                        
-                        if let d = self.list.first(where: { $0.BSDName == BSDName}), let idx = self.list.index(where: { $0.BSDName == BSDName}) {
-                            if d.removable && !removableState {
-                                if let path = d.path { self.purgableSpace.removeValue(forKey: path) }
-                                self.list.remove(at: idx)
-                                continue
-                            }
-                            
-                            if driveIdentityChanged(d, url, disk) {
-                                if let path = d.path { self.purgableSpace.removeValue(forKey: path) }
-                                self.list.remove(at: idx)
-                            } else {
-                                if let path = d.path {
-                                    self.list.updateFreeSize(idx, newValue: self.diskSpaceInBytes(path, fileSystem: d.fileSystem).free)
-                                }
-                                continue
-                            }
-                        }
-                        
-                        if var d = driveDetails(disk, removableState: removableState) {
-                            if let path = d.path {
-                                let space = self.diskSpaceInBytes(path, fileSystem: d.fileSystem)
-                                d.free = space.free
-                                d.size = space.total
-                            }
-                            guard d.size != 0 else {
-                                continue
-                            }
-                            self.list.append(d)
-                            self.list.sort()
-                        }
+    }
+
+    static let shared = Volumes()
+
+    private let lock = NSLock()
+    private var entries: [Entry]? = nil
+    private var builtAt: TimeInterval = 0
+    private var builtRemovable: Bool = false
+
+    private init() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification, NSWorkspace.didWakeNotification] {
+            center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in self?.invalidate() }
+        }
+    }
+
+    func invalidate() {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        self.releaseLocked()
+    }
+
+    func list() -> [Entry] {
+        let removable = Store.shared.bool(key: "Disk_removable", defaultValue: false)
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let entries = self.entries, self.builtRemovable == removable, now - self.builtAt < 60 {
+            return entries
+        }
+        self.releaseLocked()
+        let entries = Self.build(removable: removable)
+        self.entries = entries
+        self.builtAt = now
+        self.builtRemovable = removable
+        return entries
+    }
+
+    private func releaseLocked() {
+        self.entries = nil
+    }
+
+    private static func build(removable: Bool) -> [Entry] {
+        guard let paths = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey], options: [.skipHiddenVolumes]),
+              let session = DASessionCreate(kCFAllocatorDefault) else { return [] }
+        var entries: [Entry] = []
+        for url in paths where url.pathComponents.count == 1 || (url.pathComponents.count > 1 && url.pathComponents[1] == "Volumes") {
+            guard let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
+                  let details = driveDetails(disk, removableState: removable) else { continue }
+            var driver: io_registry_entry_t = 0
+            var id: UInt64 = 0
+            let media = DADiskCopyIOMedia(disk)
+            if media != 0 {
+                if let parent = getDeviceIOParent(media) {
+                    if IORegistryEntryGetRegistryEntryID(parent, &id) == KERN_SUCCESS {
+                        driver = parent
+                    } else {
+                        IOObjectRelease(parent)
                     }
                 }
+                IOObjectRelease(media)
             }
+            entries.append(Entry(url: url, details: details, driver: driver, driverID: id))
         }
-        
-        active.difference(from: self.list.map{ $0.BSDName }).forEach { (BSDName: String) in
-            if let idx = self.list.index(where: { $0.BSDName == BSDName }) {
-                let d = self.list.array[idx]
-                if let path = d.path { self.purgableSpace.removeValue(forKey: path) }
-                self.list.remove(at: idx)
-            }
+        return entries
+    }
+}
+
+internal class CapacityReader: Reader<Disks> {
+    internal var list: Disks = Disks()
+
+    private var purgableSpace: [URL: (Date, Int64)] = [:]
+
+    override func setup() {
+        // Matches the default shown in the settings page. Free space changes slowly.
+        self.defaultInterval = 10
+    }
+
+    public override func read() {
+        let list = Disks()
+        var paths: Set<URL> = []
+        for entry in Volumes.shared.list() {
+            var d = entry.details
+            guard let path = d.path else { continue }
+            let space = self.diskSpaceInBytes(path, fileSystem: d.fileSystem)
+            d.free = space.free
+            d.size = space.total
+            guard d.size != 0 else { continue }
+            paths.insert(path)
+            list.append(d)
         }
-        
-        self.callback(self.list)
-        
+        list.sort()
+        self.purgableSpace = self.purgableSpace.filter { paths.contains($0.key) }
+        self.list = list
+        self.callback(list)
     }
     private func diskSpaceInBytes(_ path: URL, fileSystem: String) -> (total: Int64, free: Int64) {
         var path = path
@@ -199,66 +247,39 @@ internal class ActivityReader: Reader<Disks> {
     public override func read() {
         self.readLock.lock()
         defer { self.readLock.unlock() }
-        
-        let keys: [URLResourceKey] = [.volumeNameKey]
-        let removableState = Store.shared.bool(key: "Disk_removable", defaultValue: false)
-        guard let paths = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys),
-              let session = DASessionCreate(kCFAllocatorDefault) else {
-            self.samples.removeAll()
-            
-            let list = Disks()
-            
-            for var d in self.list.array {
-                d.activity = stats()
-                list.append(d)
-            }
-            
-            self.list = list
-            self.callback(list)
-            return
-        }
-        
+
         let list = Disks()
         var values: [UInt64: stats] = [:]
-        for url in paths {
-            if url.pathComponents.count == 1 || (url.pathComponents.count > 1 && url.pathComponents[1] == "Volumes") {
-                guard let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) else {
-                    if var d = self.list.first(where: { $0.path == url }), !d.removable || removableState {
-                        d.activity = stats()
-                        list.append(d)
-                    }
-                    continue
-                }
-                guard var d = driveDetails(disk, removableState: removableState) else { continue }
-                defer { list.append(d) }
-                
-                let media = DADiskCopyIOMedia(disk)
-                guard media != 0 else { continue }
-                defer { IOObjectRelease(media) }
-                guard let driver = getDeviceIOParent(media) else { continue }
-                defer { IOObjectRelease(driver) }
-                var id: UInt64 = 0
-                guard IORegistryEntryGetRegistryEntryID(driver, &id) == KERN_SUCCESS else { continue }
-                
-                if let value = values[id] {
-                    d.activity = value
-                    continue
-                }
-                
-                let property = IORegistryEntryCreateCFProperty(driver, kIOBlockStorageDriverStatisticsKey as CFString, kCFAllocatorDefault, 0)
-                let counters = property?.takeRetainedValue() as? NSDictionary
-                let time = DispatchTime.now().uptimeNanoseconds
-                let previous = self.samples[id]
-                let elapsed = previous.map { time > $0.time ? Double(time - $0.time) / 1_000_000_000 : 0 } ?? 0
-                
-                let read = ActivityReader.activity(counters?.object(forKey: kIOBlockStorageDriverStatisticsBytesReadKey), previous: previous?.read, elapsed: elapsed)
-                let write = ActivityReader.activity(counters?.object(forKey: kIOBlockStorageDriverStatisticsBytesWrittenKey), previous: previous?.write, elapsed: elapsed)
-                d.activity = stats(read: read.rate, write: write.rate, readBytes: Int64(clamping: read.bytes ?? 0), writeBytes: Int64(clamping: write.bytes ?? 0))
-                self.samples[id] = (read.bytes, write.bytes, time)
-                values[id] = d.activity
+        var stale = false
+        for entry in Volumes.shared.list() {
+            var d = entry.details
+            defer { list.append(d) }
+            guard entry.driver != 0 else { continue }
+            let id = entry.driverID
+
+            if let value = values[id] {
+                d.activity = value
+                continue
             }
+
+            let property = IORegistryEntryCreateCFProperty(entry.driver, kIOBlockStorageDriverStatisticsKey as CFString, kCFAllocatorDefault, 0)
+            let counters = property?.takeRetainedValue() as? NSDictionary
+            // A driver that went away without an unmount notification: find the volumes again next tick.
+            if counters == nil { stale = true }
+            let time = DispatchTime.now().uptimeNanoseconds
+            let previous = self.samples[id]
+            let elapsed = previous.map { time > $0.time ? Double(time - $0.time) / 1_000_000_000 : 0 } ?? 0
+
+            let read = ActivityReader.activity(counters?.object(forKey: kIOBlockStorageDriverStatisticsBytesReadKey), previous: previous?.read, elapsed: elapsed)
+            let write = ActivityReader.activity(counters?.object(forKey: kIOBlockStorageDriverStatisticsBytesWrittenKey), previous: previous?.write, elapsed: elapsed)
+            d.activity = stats(read: read.rate, write: write.rate, readBytes: Int64(clamping: read.bytes ?? 0), writeBytes: Int64(clamping: write.bytes ?? 0))
+            self.samples[id] = (read.bytes, write.bytes, time)
+            values[id] = d.activity
         }
-        
+        if stale {
+            Volumes.shared.invalidate()
+        }
+
         list.sort()
         self.samples = self.samples.filter { values[$0.key] != nil }
         self.list = list
@@ -435,41 +456,24 @@ public class ProcessReader: Reader<[Disk_process]> {
     }
     
     public override func read() {
-        guard self.numberOfProcesses != 0, let output = runProcess(path: "/bin/ps", args: ["-Aceo pid,args", "-r"]) else { return }
+        guard self.numberOfProcesses != 0 else { return }
         
-        var snapshot = self.list
+        // Disk counters are readable only for the user's own processes, which the kernel lists directly.
+        let previous = self.list
+        var snapshot: [Int32: io] = [:]
         var processes: [Disk_process] = []
-        output.enumerateLines { (line, _) in
-            let str = line.trimmingCharacters(in: .whitespaces)
-            let pidFind = str.findAndCrop(pattern: "^\\d+")
-            guard let pid = Int32(pidFind.cropped) else { return }
-            let name = pidFind.remain.findAndCrop(pattern: "^[^ ]+").cropped
-            
-            var usage = rusage_info_current()
-            let result = withUnsafeMutablePointer(to: &usage) {
-                $0.withMemoryRebound(to: (rusage_info_t?.self), capacity: 1) {
-                    proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, $0)
-                }
-            }
-            guard result != -1 else { return }
-            
+        for pid in LocalProcesses.pids() {
+            guard let usage = LocalProcesses.usage(pid) else { continue }
             let bytesRead = Int(clamping: usage.ri_diskio_bytesread)
             let bytesWritten = Int(clamping: usage.ri_diskio_byteswritten)
+            snapshot[pid] = io(read: bytesRead, write: bytesWritten)
             
-            if snapshot[pid] == nil {
-                snapshot[pid] = io(read: bytesRead, write: bytesWritten)
+            guard let v = previous[pid] else { continue }
+            let read = bytesRead - v.read
+            let write = bytesWritten - v.write
+            if read != 0 || write != 0, let name = LocalProcesses.name(pid) {
+                processes.append(Disk_process(pid: Int(pid), name: name, read: read, write: write))
             }
-            
-            if let v = snapshot[pid] {
-                let read = bytesRead - v.read
-                let write = bytesWritten - v.write
-                if read != 0 || write != 0 {
-                    processes.append(Disk_process(pid: Int(pid), name: name, read: read, write: write))
-                }
-            }
-            
-            snapshot[pid]?.read = bytesRead
-            snapshot[pid]?.write = bytesWritten
         }
         self.list = snapshot
         
@@ -489,26 +493,6 @@ public class ProcessReader: Reader<[Disk_process]> {
     }
 }
 
-private func runProcess(path: String, args: [String] = []) -> String? {
-    let task = Process()
-    task.executableURL = URL(fileURLWithPath: path)
-    task.arguments = args
-    
-    let outputPipe = Pipe()
-    defer {
-        outputPipe.fileHandleForReading.closeFile()
-    }
-    task.standardOutput = outputPipe
-    
-    do {
-        try task.run()
-    } catch {
-        return nil
-    }
-    
-    let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-    return String(data: outputData, encoding: .utf8)
-}
 
 internal class SMARTReader: Reader<Disks> {
     internal var list: Disks = Disks()
@@ -524,6 +508,9 @@ internal class SMARTReader: Reader<Disks> {
     private var smartEnableAttempted: Set<String> = []
     
     override func setup() {
+        // SMART data is shown only in the popup and the settings preview. Opening either reads at once.
+        self.popup = true
+        self.preview = true
         self.setInterval(Store.shared.int(key: "\(ModuleType.disk.stringValue)_updateSMARTInterval", defaultValue: 30))
     }
     

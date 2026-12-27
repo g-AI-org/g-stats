@@ -16,6 +16,7 @@ public enum widget_t: String {
     case mini = "mini"
     case lineChart = "line_chart"
     case barChart = "bar_chart"
+    case streamgraph = "streamgraph"
     case pieChart = "pie_chart"
     case networkChart = "network_chart"
     case speed = "speed"
@@ -46,6 +47,9 @@ public enum widget_t: String {
         case .barChart:
             preview = BarChart(title: module, config: widgetConfig, preview: true)
             item = BarChart(title: module, config: widgetConfig, preview: false)
+        case .streamgraph:
+            preview = MemoryStreamgraphWidget(preview: true)
+            item = MemoryStreamgraphWidget()
         case .pieChart:
             preview = PieChart(title: module, config: widgetConfig, preview: true)
             item = PieChart(title: module, config: widgetConfig, preview: false)
@@ -136,6 +140,7 @@ public enum widget_t: String {
         case .mini: return localizedString("Mini widget")
         case .lineChart: return localizedString("Line chart widget")
         case .barChart: return localizedString("Bar chart widget")
+        case .streamgraph: return localizedString("Streamgraph widget")
         case .pieChart: return localizedString("Pie chart widget")
         case .networkChart: return localizedString("Network chart widget")
         case .speed: return localizedString("Speed widget")
@@ -219,12 +224,69 @@ open class WidgetWrapper: NSView, widget_p {
         return width
     }
     
+    /// The picture of the current content, copied when the menu bar's snapshots ask for it again.
+    /// Widgets that draw through it call `contentDidChange()`, `redraw()` or `display()` whenever
+    /// what they show changes.
+    public let drawingCache = DrawingCache()
+
+    /// Redraws after a change to what the widget shows. Call on the main thread.
+    public func contentDidChange() {
+        self.drawingCache.invalidate()
+        self.needsDisplay = true
+    }
+
     public func redraw() {
         DispatchQueue.main.async { [weak self] in
-            self?.needsDisplay = true
+            self?.contentDidChange()
         }
     }
-    
+
+    open override func display() {
+        self.drawingCache.invalidate()
+        guard ScreenPresence.isSeen else {
+            self.displayWhenSeen()
+            return
+        }
+        super.display()
+    }
+
+    // While nobody can see the screen, the widget draws nothing. The values it is given are kept,
+    // and it draws them once, when the screen can be seen again.
+    private var drawsWhenSeen = false
+    private var observesPresence = false
+
+    open override var needsDisplay: Bool {
+        get { super.needsDisplay }
+        set {
+            guard newValue, !ScreenPresence.isSeen else {
+                super.needsDisplay = newValue
+                return
+            }
+            self.displayWhenSeen()
+        }
+    }
+
+    open override func setNeedsDisplay(_ invalidRect: NSRect) {
+        guard ScreenPresence.isSeen else {
+            self.displayWhenSeen()
+            return
+        }
+        super.setNeedsDisplay(invalidRect)
+    }
+
+    private func displayWhenSeen() {
+        self.drawsWhenSeen = true
+        guard !self.observesPresence else { return }
+        self.observesPresence = true
+        NotificationCenter.default.addObserver(self, selector: #selector(self.screenPresenceChanged), name: .screenPresenceChanged, object: nil)
+    }
+
+    @objc private func screenPresenceChanged() {
+        guard self.drawsWhenSeen, ScreenPresence.isSeen else { return }
+        self.drawsWhenSeen = false
+        super.needsDisplay = true
+    }
+
     open func settings() -> NSView { return NSView() }
     
     open override func mouseDown(with event: NSEvent) {
@@ -300,10 +362,20 @@ public class SWidget {
     // show item in the menu bar
     public func enable() {
         guard self.isActive else { return }
+        if self.computeHidesMenuBar {
+            self.toggleCallback?(self.type, false)
+            debug("widget \(self.type.rawValue) hidden by Compute", log: self.log)
+            return
+        }
         self.toggleCallback?(self.type, true)
         debug("widget \(self.type.rawValue) enabled", log: self.log)
     }
     
+    fileprivate var computeHidesMenuBar: Bool {
+        guard self.module == "CPU" || self.module == "GPU" else { return false }
+        return Module.computeModeActive
+    }
+
     // remove item from the menu bar
     public func disable() {
         self.toggleCallback?(self.type, false)
@@ -379,6 +451,15 @@ public class SWidget {
             ])
         }
     }
+    
+    /// Opens or closes the module popup as a click on this widget would. Returns false when the
+    /// widget has no menu bar item of its own.
+    @discardableResult
+    public func clickForPopup() -> Bool {
+        guard self.menuBarItem?.button?.window != nil else { return false }
+        self.togglePopup()
+        return true
+    }
 }
 
 public class MenuBar {
@@ -396,7 +477,7 @@ public class MenuBar {
     public var view: MenuBarView = MenuBarView()
     public var oneView: Bool = false
     public var activeWidgets: [SWidget] {
-        self.widgets.filter({ $0.isActive })
+        self.widgets.filter({ $0.isActive && !$0.computeHidesMenuBar })
     }
     public var sortedWidgets: [widget_t] {
         get {
@@ -428,11 +509,13 @@ public class MenuBar {
         
         NotificationCenter.default.addObserver(self, selector: #selector(listenForOneView), name: .toggleOneView, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(listenForWidgetRearrange), name: .widgetRearrange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(listenForComputeVisibility), name: .computeVisibilityChanged, object: nil)
     }
     
     deinit {
         NotificationCenter.default.removeObserver(self, name: .toggleOneView, object: nil)
         NotificationCenter.default.removeObserver(self, name: .widgetRearrange, object: nil)
+        NotificationCenter.default.removeObserver(self, name: .computeVisibilityChanged, object: nil)
     }
     
     public func append(_ widget: SWidget) {
@@ -442,6 +525,7 @@ public class MenuBar {
                     DispatchQueue.main.async(execute: {
                         s.recalculateWidth()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                            guard s.activeWidgets.contains(where: { $0 === w }) else { return }
                             s.view.addWidget(w.item)
                             s.view.recalculate(s.sortedWidgets)
                         }
@@ -485,7 +569,7 @@ public class MenuBar {
     
     private func setupMenuBarItem(_ state: Bool) {
         DispatchQueue.main.async(execute: {
-            if state && self.active {
+            if state && self.active && !self.widgets.contains(where: { $0.computeHidesMenuBar }) {
                 guard self.menuBarItem == nil else { return }
                 restoreNSStatusItemPosition(id: self.moduleName)
                 self.menuBarItem = NSStatusBar.system.statusItem(withLength: 0)
@@ -522,6 +606,16 @@ public class MenuBar {
         
         self.view.recalculate(self.sortedWidgets)
         self.callback?()
+    }
+    
+    /// Opens or closes the module popup as a click on its menu bar item would.
+    @discardableResult
+    public func clickForPopup() -> Bool {
+        if self.oneView, self.menuBarItem?.button?.window != nil {
+            self.togglePopup()
+            return true
+        }
+        return self.activeWidgets.contains(where: { $0.clickForPopup() })
     }
     
     @objc private func togglePopup() {
@@ -562,6 +656,15 @@ public class MenuBar {
         }
     }
     
+    @objc private func listenForComputeVisibility() {
+        guard self.moduleName == "CPU" || self.moduleName == "GPU", self.active else { return }
+        if self.oneView && !self.combinedModules {
+            self.setupMenuBarItem(!Module.computeModeActive)
+        }
+        self.widgets.forEach { $0.enable() }
+        self.recalculateWidth()
+    }
+
     @objc private func listenForWidgetRearrange(_ notification: Notification) {
         guard let name = notification.userInfo?["module"] as? String, name == self.moduleName else {
             return

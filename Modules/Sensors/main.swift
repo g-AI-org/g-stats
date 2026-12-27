@@ -25,6 +25,11 @@ public class Sensors: Module {
     
     private var selectedSensor: String
     
+    /// Sensors chosen for the stack and bar widgets, refreshed when the selection changes instead of
+    /// being looked up for every sensor on every read.
+    private let widgetKeysLock = NSLock()
+    private var widgetKeys: Set<String> = []
+    
     public init() {
         self.settingsView = Settings(.sensors)
         self.popupView = Popup()
@@ -51,7 +56,8 @@ public class Sensors: Module {
         self.notificationsView.setup(self.sensorsReader?.list.sensors)
         
         self.settingsView.callback = { [weak self] in
-            self?.sensorsReader?.read()
+            self?.refreshReaderDemand()
+            self?.sensorsReader?.readSoon()
         }
         self.settingsView.setInterval = { [weak self] value in
             self?.sensorsReader?.setInterval(value)
@@ -64,6 +70,7 @@ public class Sensors: Module {
                     self?.portalView.setup(self?.sensorsReader?.list.sensors)
                     self?.settingsView.setList(self?.sensorsReader?.list.sensors)
                     self?.notificationsView.setup(self?.sensorsReader?.list.sensors)
+                    self?.refreshReaderDemand()
                 }
             }
         }
@@ -75,13 +82,15 @@ public class Sensors: Module {
                     self?.portalView.setup(self?.sensorsReader?.list.sensors)
                     self?.settingsView.setList(self?.sensorsReader?.list.sensors)
                     self?.notificationsView.setup(self?.sensorsReader?.list.sensors)
+                    self?.refreshReaderDemand()
                 }
             }
         }
         self.selectedSensor = Store.shared.string(key: "\(ModuleType.sensors.stringValue)_sensor", defaultValue: self.selectedSensor)
         self.settingsView.selectedHandler = { [weak self] value in
             self?.selectedSensor = value
-            self?.sensorsReader?.read()
+            self?.refreshReaderDemand()
+            self?.sensorsReader?.readSoon()
         }
         
         self.setReaders([self.sensorsReader])
@@ -99,6 +108,48 @@ public class Sensors: Module {
         }
     }
     
+    /// The energy total adds up the system power over time, so it keeps reading while nobody can see
+    /// the screen. Scoped to the notifications, that is one sensor per read.
+    public override var needsReadingsWhileUnseen: Bool {
+        self.sensorsReader?.list.sensors.contains(where: { $0.key == "PSTR" }) ?? false
+    }
+
+    /// While the popup and the combined popup are closed, reads only what the widgets and
+    /// notifications show, unless the popup history records in the background or Stats Remote
+    /// receives every sensor. While nobody can see the screen, only the notifications count.
+    public override func readerDemandDidChange() {
+        guard let reader = self.sensorsReader else { return }
+        let sensors = reader.list.sensors
+        let selected = Set(sensors.filter({ $0.state }).map(\.key))
+        self.widgetKeysLock.lock()
+        self.widgetKeys = selected
+        self.widgetKeysLock.unlock()
+
+        let seen = ScreenPresence.isSeen
+        let onScreen = seen && (self.isPopupVisible || Module.portalsVisible)
+        var scope: Set<String>? = nil
+        if !onScreen && !self.popupView.history.needsDataWhileHidden && !SystemStats.shared.wantsMetrics(module: self.config.name) {
+            var keys = self.notificationsView.watchedKeys
+            for widget in seen ? self.menuBar.activeWidgets : [] {
+                switch widget.item {
+                case is Mini:
+                    keys.insert(self.selectedSensor)
+                case is StackWidget:
+                    keys.formUnion(selected)
+                case is BarChart:
+                    keys.formUnion(sensors.filter({ $0 is Fan && selected.contains($0.key) }).map(\.key))
+                case is IconWidget:
+                    keys.formUnion(sensors.filter({ $0 is Fan && !$0.isComputed }).map(\.key))
+                default: break
+                }
+            }
+            scope = keys
+        }
+        if reader.setScope(scope) {
+            reader.readSoon()
+        }
+    }
+    
     private func usageCallback(_ raw: Sensors_List?) {
         guard let value = raw, self.enabled else { return }
         
@@ -107,6 +158,9 @@ public class Sensors: Module {
         self.notificationsView.usageCallback(value.sensors)
         
         let activeWidgets = self.menuBar.widgets.filter{ $0.isActive }
+        self.widgetKeysLock.lock()
+        let widgetKeys = self.widgetKeys
+        self.widgetKeysLock.unlock()
         self.sensorsReader?.sleepMode(state: activeWidgets.contains(where: {$0.item is Label}) && activeWidgets.count == 1)
         
         activeWidgets.forEach { (w: SWidget) in
@@ -129,7 +183,7 @@ public class Sensors: Module {
                 var list: [Stack_t] = []
                 
                 value.sensors.forEach { (s: Sensor_p) in
-                    if s.state {
+                    if widgetKeys.contains(s.key) {
                         var value = s.formattedMiniValue
                         if let f = s as? Fan {
                             if self.fanValueState == .percentage {
@@ -144,7 +198,7 @@ public class Sensors: Module {
             case let widget as BarChart:
                 var flatList: [[ColorValue]] = []
                 value.sensors.filter{ $0 is Fan }.forEach { (s: Sensor_p) in
-                    if s.state, let f = s as? Fan {
+                    if widgetKeys.contains(s.key), let f = s as? Fan {
                         flatList.append([ColorValue(Double(f.percentage) / 100)])
                     }
                 }

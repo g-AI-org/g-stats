@@ -35,28 +35,38 @@ internal class UsageReader: Reader<Battery_Usage> {
         }
     }
     
+    /// Power-change notifications keep the widgets current while the timer is paused, so the
+    /// reader listens from the moment the module starts until it is stopped.
     public override func start() {
         super.start()
         guard self.source == nil else { return }
-        
+
         let context = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        
+
         guard let source = IOPSNotificationCreateRunLoopSource({ (context) in
             guard let ctx = context else {
                 return
             }
-            
+
             let watcher = Unmanaged<UsageReader>.fromOpaque(ctx).takeUnretainedValue()
-            if watcher.active {
+            guard watcher.source != nil else { return }
+            DispatchQueue.global(qos: .utility).async {
                 watcher.read()
             }
         }, context)?.takeRetainedValue() else {
             return
         }
-        
+
         self.source = source
         self.loop = RunLoop.current.getCFRunLoop()
         CFRunLoopAddSource(self.loop, source, .defaultMode)
+
+        // The timer did not start, so read once to replace the saved value from the last run.
+        if !self.active {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.read()
+            }
+        }
     }
     
     public override func stop() {

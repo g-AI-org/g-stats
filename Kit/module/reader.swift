@@ -15,7 +15,12 @@ public protocol Reader_p {
     var popup: Bool { get }
     var preview: Bool { get }
     var sleep: Bool { get }
-    
+    /// Consumers outside the popup and settings page (widgets, notifications, background history).
+    /// When set, the reader runs only while a visible view or this closure needs it.
+    var demand: (() -> Bool)? { get }
+    /// Whether the reader is running, between `start()` and `pause()` or `stop()`.
+    var active: Bool { get }
+
     func setup()
     func read()
     func terminate()
@@ -49,15 +54,15 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
         get { self.valueQueue.sync { self._value } }
         set { self.valueQueue.sync { self._value = newValue } }
     }
-    public var name: String {
-        String(NSStringFromClass(type(of: self)).split(separator: ".").last ?? "unknown")
-    }
+    public private(set) lazy var name: String = String(NSStringFromClass(type(of: self)).split(separator: ".").last ?? "unknown")
+    private lazy var moduleKey: String = "\(self.module.stringValue)@\(self.name)"
     
     public var interval: Double? = nil
     public var defaultInterval: Int = 1
     public var popup: Bool = false
     public var preview: Bool = false
     public var sleep: Bool = false
+    public var demand: (() -> Bool)? = nil
     
     public var alignToSecondBoundary: Bool = false
     public var alignOffset: TimeInterval = 0
@@ -92,8 +97,9 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
         self.callbackHandler = callback
         
         super.init()
-        DB.shared.setup(T.self, "\(module.stringValue)@\(self.name)")
-        if let lastValue = DB.shared.findOne(T.self, key: "\(module.stringValue)@\(self.name)") {
+        DB.shared.setup(T.self, self.moduleKey)
+        // Show the last saved value at once, before the first read completes.
+        if let lastValue = DB.shared.findOne(T.self, key: self.moduleKey) {
             self.value = lastValue
             callback(lastValue)
         }
@@ -103,7 +109,7 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
     }
     
     deinit {
-        DB.shared.insert(key: "\(self.module.stringValue)@\(self.name)", value: self.value)
+        DB.shared.insert(key: self.moduleKey, value: self.value)
     }
     
     public func initStoreValues(title: String) {
@@ -113,7 +119,7 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
     }
     
     public func callback(_ value: T?) {
-        let moduleKey = "\(self.module.stringValue)@\(self.name)"
+        let moduleKey = self.moduleKey
         self.value = value
         if let value {
             self.recordHistory(value)
@@ -149,15 +155,14 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
             guard elapsed > 0, elapsed <= interval * 3 else { return }
             guard abs(date.timeIntervalSince(previous.date) - elapsed) < max(interval, 1) else { return }
             
-            DB.shared.recordHistory(key: "\(self.module.stringValue)@\(self.name)", value: value, at: date, duration: elapsed)
+            DB.shared.recordHistory(key: self.moduleKey, value: value, at: date, duration: elapsed)
         }
     }
     
     open func start() {
-        if (self.popup || self.preview || self.sleep) && self.locked {
-            DispatchQueue.global(qos: .background).async {
-                self.read()
-            }
+        // A reader that nothing needs stays idle. The last saved value is already shown. The module
+        // unlocks each reader it needs before starting it.
+        if self.locked {
             return
         }
         
@@ -171,8 +176,9 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
                 }
             } else if !self.initlizalized {
                 self.startNormalRepeater()
-                DispatchQueue.global(qos: .background).async { self.read() }
                 self.repeatTask?.start()
+                // The first read runs at once, on the reader's queue so it never overlaps a tick.
+                self.repeatTask?.fireNow()
                 self.initlizalized = true
             } else {
                 self.repeatTask?.start()
@@ -218,8 +224,16 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
         }
     }
     
+    /// Reads now on the reader's own queue, so the read never overlaps a scheduled one. Does nothing
+    /// while the reader is paused.
+    public func readSoon() {
+        self.alignQueue.sync {
+            self.repeatTask?.fireNow()
+        }
+    }
+
     public func save(_ value: T) {
-        DB.shared.insert(key: "\(self.module.stringValue)@\(self.name)", value: value, force: true)
+        DB.shared.insert(key: self.moduleKey, value: value, force: true)
     }
     
     private func delayToNextSecondBoundary() -> TimeInterval {
@@ -254,11 +268,11 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
         self.alignQueue.asyncAfter(deadline: .now() + self.delayToNextSecondBoundary()) { [weak self] in
             guard let self, self.alignGeneration == generation, self.repeatTask == nil else { return }
 
-            DispatchQueue.global(qos: .background).async { self.read() }
             self.repeatTask = Repeater(seconds: Int(interval)) { [weak self] in
                 self?.read()
             }
             self.repeatTask?.start()
+            self.repeatTask?.fireNow()
         }
     }
     
@@ -267,14 +281,9 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
 
         debug("Sleep mode: \(state ? "on" : "off")", log: self.log)
         self.sleep = state
-
-        if state {
-            if self.locked {
-                self.pause()
-            }
-        } else {
-            self.start()
-        }
+        // A sleeping reader runs only while the popup or the settings page is open. The module
+        // re-checks the reader and starts or pauses it.
+        refreshReaderDemand(self.module.stringValue)
     }
 }
 

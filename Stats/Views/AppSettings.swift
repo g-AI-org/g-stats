@@ -26,6 +26,10 @@ class ApplicationSettings: NSStackView {
         get { Store.shared.bool(key: "CombinedModules", defaultValue: false) }
         set { Store.shared.set(key: "CombinedModules", value: newValue) }
     }
+    private var computeState: Bool {
+        get { Store.shared.bool(key: "Compute_state", defaultValue: true) }
+        set { Store.shared.set(key: "Compute_state", value: newValue) }
+    }
     private var combinedModulesSpacing: String {
         get { Store.shared.string(key: "CombinedModules_spacing", defaultValue: "none") }
         set { Store.shared.set(key: "CombinedModules_spacing", value: newValue) }
@@ -56,6 +60,7 @@ class ApplicationSettings: NSStackView {
     }
     
     private var updateSelector: NSPopUpButton?
+    private var computeEnabledSwitch: NSSwitch?
     private var startAtLoginBtn: NSSwitch?
     private var remoteControlBtn: NSSwitch?
     private var remoteUpdatesBtn: NSSwitch?
@@ -78,6 +83,7 @@ class ApplicationSettings: NSStackView {
     private var GPUTest: GPUStressTest? = GPUStressTest()
     
     private var planField: NSTextField?
+    private let build = AppBuildInfo()
     
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: Constants.Settings.width, height: Constants.Settings.height))
@@ -93,19 +99,36 @@ class ApplicationSettings: NSStackView {
         scrollView.stackView.spacing = Constants.Settings.margin
         
         scrollView.stackView.addArrangedSubview(self.informationView())
+        scrollView.stackView.addArrangedSubview(self.componentsView())
+
+        #if arch(arm64)
+        let computeEnabledSwitch = switchView(action: #selector(self.toggleCompute), state: self.computeState)
+        self.computeEnabledSwitch = computeEnabledSwitch
+        scrollView.stackView.addArrangedSubview(PreferencesSection([
+            PreferencesRow(
+                localizedString("Combine CPU and GPU into Compute"),
+                localizedString("Shows GPU and CPU activity by core type in a single menu bar widget."),
+                component: computeEnabledSwitch
+            )
+        ]))
+        #endif
         
+#if SYSTEM_MANAGER_HOST
+        let updateRows: [PreferencesRow] = []
+#else
         self.updateSelector = selectView(
             action: #selector(self.toggleUpdateInterval),
             items: AppUpdateIntervals,
             selected: self.updateIntervalValue
         )
+        let updateRows = [PreferencesRow(localizedString("Check for updates"), component: self.updateSelector!)]
+#endif
         self.startAtLoginBtn = switchView(
             action: #selector(self.toggleLaunchAtLogin),
             state: LaunchAtLogin.isEnabled
         )
         
-        scrollView.stackView.addArrangedSubview(PreferencesSection([
-            PreferencesRow(localizedString("Check for updates"), component: self.updateSelector!),
+        scrollView.stackView.addArrangedSubview(PreferencesSection(updateRows + [
             PreferencesRow(localizedString("Temperature"), component: selectView(
                 action: #selector(self.toggleTemperatureUnits),
                 items: TemperatureUnits,
@@ -252,12 +275,14 @@ class ApplicationSettings: NSStackView {
     }
     
     internal func viewWillAppear() {
+        self.computeEnabledSwitch?.state = self.computeState ? .on : .off
         self.startAtLoginBtn?.state = LaunchAtLogin.isEnabled ? .on : .off
         self.remoteControlBtn?.state = SystemStats.shared.control ? .on : .off
         
         self.planField?.stringValue = SystemStats.shared.plan?.rawValue.capitalized ?? "Free"
         self.setRemoteSettings(SystemStats.shared.isAuthorized)
         
+#if !SYSTEM_MANAGER_HOST
         var idx = self.updateSelector?.indexOfSelectedItem ?? 0
         if let items = self.updateSelector?.menu?.items {
             for (i, item) in items.enumerated() {
@@ -267,63 +292,53 @@ class ApplicationSettings: NSStackView {
             }
         }
         self.updateSelector?.selectItem(at: idx)
+#endif
     }
     
     private func informationView() -> NSView {
-        let view = NSStackView()
-        view.heightAnchor.constraint(equalToConstant: 220).isActive = true
-        view.orientation = .vertical
-        view.distribution = .fill
-        view.alignment = .centerY
-        view.spacing = 0
-        
-        let container: NSGridView = NSGridView()
-        container.heightAnchor.constraint(equalToConstant: 180).isActive = true
-        container.rowSpacing = 0
-        container.yPlacement = .center
-        container.xPlacement = .center
-        
-        let iconView: NSImageView = NSImageView(image: NSImage(named: NSImage.Name("Stats"))!)
-        
-        let statsName: NSTextField = TextView(frame: NSRect(x: 0, y: 0, width: view.frame.width, height: 22))
-        statsName.alignment = .center
-        statsName.font = NSFont.systemFont(ofSize: 20, weight: .regular)
-        statsName.stringValue = "Stats"
-        statsName.isSelectable = true
-        
-        let versionNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as! String
-        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as! String
-        
-        let statsVersion: NSTextField = TextView(frame: NSRect(x: 0, y: 0, width: view.frame.width, height: 16))
-        statsVersion.alignment = .center
-        statsVersion.font = NSFont.systemFont(ofSize: 12, weight: .regular)
-        statsVersion.stringValue = "\(localizedString("Version")) \(versionNumber)"
-        statsVersion.isSelectable = true
-        statsVersion.toolTip = "\(localizedString("Build number")) \(buildNumber)"
-        
-        let updateButton: NSButton = NSButton()
-        updateButton.title = localizedString("Check for update")
-        updateButton.bezelStyle = .rounded
-        updateButton.target = self
-        updateButton.action = #selector(self.updateAction)
-        
-        container.addRow(with: [iconView])
-        container.addRow(with: [statsName])
-        container.addRow(with: [statsVersion])
-        container.addRow(with: [updateButton])
-        
-        container.row(at: 1).height = 22
-        container.row(at: 2).height = 20
-        container.row(at: 3).height = 30
-        
-        view.addArrangedSubview(container)
-        
-        return view
+        let iconView = NSImageView(image: NSImage(named: "Stats") ?? NSApp.applicationIconImage)
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 48).isActive = true
+
+#if SYSTEM_MANAGER_HOST
+        let name = aboutLabel("System Manager", size: 20, weight: .semibold)
+#else
+        let name = aboutLabel("g-stats", size: 20, weight: .semibold)
+#endif
+        let versionLabel = self.build.sourceVersion == nil ? localizedString("Bundle version") : localizedString("Version")
+        let version = aboutLabel("\(versionLabel) \(self.build.displayVersion)", color: .secondaryLabelColor)
+        version.toolTip = "\(localizedString("Build number")) \(self.build.bundleBuild)"
+        let identity = NSStackView(views: [name, version])
+        identity.orientation = .vertical
+        identity.alignment = .leading
+        identity.spacing = 2
+
+#if SYSTEM_MANAGER_HOST
+        let header = NSStackView(views: [iconView, identity, NSView()])
+#else
+        let updateButton = buttonView(#selector(self.updateAction), text: localizedString("Check for update"))
+        let header = NSStackView(views: [iconView, identity, NSView(), updateButton])
+#endif
+        header.alignment = .centerY
+        header.spacing = 12
+        header.edgeInsets = NSEdgeInsets(top: 12, left: 8, bottom: 8, right: 8)
+        return header
+    }
+
+    private func componentsView() -> NSView {
+        let root = AboutComponentView(self.build.components, expanded: true)
+        let section = PreferencesSection(title: localizedString("Built from"), [root])
+        section.setAccessibilityLabel(localizedString("Built from"))
+        return section
     }
     
     // MARK: - actions
     
     @objc private func updateAction() {
+#if SYSTEM_MANAGER_HOST
+        return
+#else
         updater.check(force: true, completion: { result, error in
             if error != nil {
                 debug("error updater.check(): \(error!.localizedDescription)")
@@ -345,6 +360,7 @@ class ApplicationSettings: NSStackView {
                 return
             })
         })
+#endif
     }
     
     @objc private func toggleUpdateInterval(_ sender: NSMenuItem) {
@@ -360,7 +376,7 @@ class ApplicationSettings: NSStackView {
     @objc private func toggleDock(_ sender: NSButton) {
         let state = sender.state
         Store.shared.set(key: "dockIcon", value: state == NSControl.StateValue.on)
-        NSApp.updateWindows()
+        (NSApp.delegate as? AppDelegate)?.updateDockIcon()
         if state == .off {
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
@@ -373,6 +389,11 @@ class ApplicationSettings: NSStackView {
         }
     }
     
+    @objc private func toggleCompute(_ sender: NSControl) {
+        self.computeState = controlState(sender)
+        NotificationCenter.default.post(name: .computeModeChanged, object: nil)
+    }
+
     @objc private func toggleCombinedModules(_ sender: NSButton) {
         self.combinedModulesState = sender.state == NSControl.StateValue.on
         self.updateCombinedModulesSettings()
@@ -596,6 +617,7 @@ class ApplicationSettings: NSStackView {
     
     @objc private func toggleSystemWidgetsUpdatesState(_ sender: NSButton) {
         self.systemWidgetsUpdatesState = sender.state == NSControl.StateValue.on
+        refreshReaderDemand("*")
     }
 }
 
@@ -719,6 +741,191 @@ private class ModuleSelectorView: NSStackView {
                 stop.pointee = true
             }
         }
+    }
+}
+
+private struct AppBuildInfo {
+    let sourceVersion = Bundle.main.object(forInfoDictionaryKey: "GStatsSourceVersion") as? String
+    let bundleVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+    let bundleBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+    private let commit = Bundle.main.object(forInfoDictionaryKey: "GStatsSourceCommit") as? String
+    private let dirty = Bundle.main.object(forInfoDictionaryKey: "GStatsSourceDirty") as? Bool ?? false
+    private let shallow = Bundle.main.object(forInfoDictionaryKey: "GStatsSourceShallow") as? Bool ?? false
+
+    var displayVersion: String { self.sourceVersion ?? self.bundleVersion }
+
+    var components: AboutComponent {
+        let upstream = URL(string: "https://github.com/exelban/stats")!
+        let bundle = Bundle.main
+        let files = FileManager.default
+        var bundled: [AboutComponent] = []
+        if let url = bundle.privateFrameworksURL,
+           let frameworks = try? files.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            bundled.append(contentsOf: frameworks.filter { $0.pathExtension == "framework" }
+                .map(\.lastPathComponent).sorted().map { AboutComponent($0) })
+        }
+        if let url = bundle.builtInPlugInsURL,
+           let extensions = try? files.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            bundled.append(contentsOf: extensions.filter { $0.pathExtension == "appex" }
+                .map(\.lastPathComponent).sorted().map { AboutComponent($0) })
+        }
+        let helpers = [
+            ("LaunchAtLogin.app", "Contents/Library/LoginItems/LaunchAtLogin.app"),
+            ("SMC fan helper", "Contents/Library/LaunchServices/eu.exelban.Stats.SMC.Helper")
+        ]
+        for (name, path) in helpers where files.fileExists(atPath: bundle.bundleURL.appendingPathComponent(path).path) {
+            bundled.append(AboutComponent(name))
+        }
+        if bundle.url(forResource: "smc", withExtension: nil) != nil {
+            bundled.append(AboutComponent("smc"))
+        }
+
+        // This revision is the upstream source of the fork, after the v3.0.26 release.
+        let stats = AboutComponent("Stats", version: "3.0.26",
+                                   repository: upstream,
+                                   commit: "cb9317e228dae415e06cffbdeed734b46f50592e",
+                                   notes: [localizedString("Upstream base"), "MIT"])
+        // These are the source pins used by Kit/scripts/build-leveldb.py.
+        let snappy = AboutComponent("Snappy", version: "1.3.1",
+                                    repository: URL(string: "https://github.com/google/snappy"),
+                                    commit: "9c28114a38866f6deeaa826db918293bc28ae410",
+                                    notes: ["BSD-3-Clause"])
+        let levelDB = AboutComponent("LevelDB", version: "1.23",
+                                     repository: URL(string: "https://github.com/google/leveldb"),
+                                     commit: "068d5ee1a3ac40dabd00d211d5013af44be55bea",
+                                     notes: ["BSD-3-Clause"], children: [snappy])
+        var children = [stats, levelDB]
+        if !bundled.isEmpty {
+            children.append(AboutComponent(localizedString("Bundled modules and helpers"), children: bundled))
+        }
+        var notes = ["AGPL-3.0-only", localizedString("No warranty")]
+        if self.dirty { notes.append(localizedString("Built with uncommitted changes")) }
+        if self.shallow { notes.append(localizedString("Revision count uses the available Git history")) }
+        return AboutComponent("g-stats", version: self.displayVersion,
+                              repository: URL(string: "https://github.com/g-AI-org/g-stats"),
+                              commit: self.commit, notes: notes, children: children,
+                              license: bundle.url(forResource: "LICENSE", withExtension: nil) ??
+                                URL(string: "https://www.gnu.org/licenses/agpl-3.0.html"))
+    }
+}
+
+private struct AboutComponent {
+    let name: String
+    let version: String?
+    let repository: URL?
+    let commit: String?
+    let notes: [String]
+    let children: [AboutComponent]
+    let license: URL?
+
+    init(_ name: String, version: String? = nil, repository: URL? = nil, commit: String? = nil,
+         notes: [String] = [], children: [AboutComponent] = [], license: URL? = nil) {
+        self.name = name
+        self.version = version
+        self.repository = repository
+        self.commit = commit
+        self.notes = notes
+        self.children = children
+        self.license = license
+    }
+}
+
+private func aboutLabel(_ value: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
+                        color: NSColor = .labelColor) -> NSTextField {
+    let field = TextView()
+    field.stringValue = value
+    field.font = .systemFont(ofSize: size, weight: weight)
+    field.textColor = color
+    field.isSelectable = true
+    return field
+}
+
+private final class AboutComponentView: NSStackView {
+    private let details = NSStackView()
+    private let disclosure = NSButton()
+
+    init(_ component: AboutComponent, expanded: Bool = false) {
+        super.init(frame: .zero)
+        self.orientation = .vertical
+        self.alignment = .leading
+        self.spacing = 5
+        self.detachesHiddenViews = true
+
+        let row = NSStackView()
+        row.alignment = .centerY
+        row.spacing = 6
+        let hasDetails = component.repository != nil || component.commit != nil ||
+            !component.notes.isEmpty || !component.children.isEmpty || component.license != nil
+        if hasDetails {
+            self.disclosure.isBordered = false
+            self.disclosure.imagePosition = .imageOnly
+            self.disclosure.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+            self.disclosure.contentTintColor = .secondaryLabelColor
+            self.disclosure.widthAnchor.constraint(equalToConstant: 16).isActive = true
+            self.disclosure.heightAnchor.constraint(equalToConstant: 19).isActive = true
+            self.disclosure.target = self
+            self.disclosure.action = #selector(self.toggleDetails)
+            self.disclosure.setAccessibilityLabel(component.name)
+            row.addArrangedSubview(self.disclosure)
+        } else {
+            let spacer = NSView()
+            spacer.widthAnchor.constraint(equalToConstant: 16).isActive = true
+            row.addArrangedSubview(spacer)
+        }
+        row.addArrangedSubview(aboutLabel(component.name, weight: hasDetails ? .medium : .regular))
+        if let version = component.version {
+            row.addArrangedSubview(aboutLabel(version, color: .secondaryLabelColor))
+        }
+        self.addArrangedSubview(row)
+        guard hasDetails else { return }
+
+        self.details.orientation = .vertical
+        self.details.alignment = .leading
+        self.details.spacing = 5
+        self.details.edgeInsets = NSEdgeInsets(top: 0, left: 22, bottom: 2, right: 0)
+        if let repository = component.repository {
+            self.details.addArrangedSubview(self.linkRow(localizedString("Source"), url: repository))
+        }
+        if let commit = component.commit {
+            let url = component.repository?.appendingPathComponent("commit").appendingPathComponent(commit)
+            let revision = self.linkRow("\(localizedString("Commit")) \(commit.prefix(12))", url: url)
+            revision.toolTip = commit
+            self.details.addArrangedSubview(revision)
+        }
+        if !component.notes.isEmpty {
+            self.details.addArrangedSubview(aboutLabel(component.notes.joined(separator: " · "), size: 11, color: .secondaryLabelColor))
+        }
+        if let license = component.license {
+            self.details.addArrangedSubview(self.linkRow(localizedString("License"), url: license))
+        }
+        for child in component.children {
+            self.details.addArrangedSubview(AboutComponentView(child))
+        }
+        self.addArrangedSubview(self.details)
+        self.setExpanded(expanded)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func linkRow(_ title: String, url: URL?) -> NSStackView {
+        let row = NSStackView(views: [aboutLabel(title, size: 11, color: .secondaryLabelColor)])
+        row.alignment = .centerY
+        row.spacing = 5
+        if let url { row.addArrangedSubview(LinkButton(url)) }
+        return row
+    }
+
+    private func setExpanded(_ expanded: Bool) {
+        self.details.isHidden = !expanded
+        self.disclosure.image = NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.forward",
+                                        accessibilityDescription: nil)
+        self.disclosure.setAccessibilityExpanded(expanded)
+    }
+
+    @objc private func toggleDetails() {
+        self.setExpanded(self.details.isHidden)
     }
 }
 

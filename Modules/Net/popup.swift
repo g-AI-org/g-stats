@@ -76,7 +76,18 @@ internal class Popup: PopupWrapper {
     private var chartFixedScale: Int = 12
     private var chartFixedScaleSize: SizeUnit = .MB
     private var chartPrefSection: PreferencesSection? = nil
+    private var usageChartContainer: NSView? = nil
+    private var usageSection: NSStackView? = nil
+    /// Upload and download history. The speed is read for the widgets anyway; this only decides
+    /// whether the chart keeps points while the popup is closed.
+    public private(set) lazy var usageHistory = HistoryRecording(module: self.title, key: "usage")
     private var connectivityChart: GridChartView? = nil
+    private var latencyChart: LineChartView? = nil
+    private var connectivityChartContainer: NSView? = nil
+    private var connectivitySection: NSStackView? = nil
+    /// Latency and connectivity history. Pings run while the popup is closed only if it records in the background.
+    public private(set) lazy var connectivityHistory = HistoryRecording(module: self.title, key: "connectivity")
+    override var historyRecordings: [HistoryRecording] { [self.usageHistory, self.connectivityHistory] }
     
     private var processesInitialized: Bool = false
     
@@ -206,11 +217,18 @@ internal class Popup: PopupWrapper {
     }
     
     private func initChart() -> NSView {
-        let view: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 90 + Constants.Popup.separatorHeight))
-        view.heightAnchor.constraint(equalToConstant: view.bounds.height).isActive = true
+        let section = NSStackView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 0))
+        section.orientation = .vertical
+        section.spacing = 0
         
-        let separator = separatorView(localizedString("Usage history"), origin: NSPoint(x: 0, y: 90), width: self.frame.width)
-        let container: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: separator.frame.origin.y))
+        let header = HistoryHeader(title: localizedString("Usage history"), history: self.usageHistory) { [weak self] history in
+            self?.usageHistoryChanged(history)
+        }
+        section.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalToConstant: self.frame.width).isActive = true
+        
+        let container: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 90))
+        container.heightAnchor.constraint(equalToConstant: container.bounds.height).isActive = true
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.lightGray.withAlphaComponent(0.1).cgColor
         container.layer?.cornerRadius = Constants.Popup.radius
@@ -226,17 +244,59 @@ internal class Popup: PopupWrapper {
         container.addSubview(chart)
         self.chart = chart
         
-        view.addSubview(separator)
-        view.addSubview(container)
+        section.addArrangedSubview(container)
+        self.usageChartContainer = container
+        self.usageSection = section
+        if !self.usageHistory.isShown {
+            container.removeFromSuperview()
+        }
         
-        return view
+        return section
+    }
+    
+    private func usageHistoryChanged(_ history: HistoryRecording) {
+        guard let section = self.usageSection, let chart = self.usageChartContainer else { return }
+        if history.isShown, chart.superview == nil {
+            section.addArrangedSubview(chart)
+        } else if !history.isShown, chart.superview != nil {
+            chart.removeFromSuperview()
+            self.chart?.clear()
+        }
+        self.recalculateHeight()
     }
     
     private func initConnectivityChart() -> NSView {
-        let view: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 30 + Constants.Popup.separatorHeight))
+        let section = NSStackView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 0))
+        section.orientation = .vertical
+        section.spacing = 0
+        
+        let header = HistoryHeader(title: localizedString("Connectivity history"), history: self.connectivityHistory) { [weak self] history in
+            self?.connectivityHistoryChanged(history)
+        }
+        section.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalToConstant: self.frame.width).isActive = true
+        
+        let latencyHeight: CGFloat = 50
+        let gridHeight: CGFloat = 30
+        let spacing: CGFloat = Constants.Popup.spacing * 2
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: latencyHeight + spacing + gridHeight))
         view.heightAnchor.constraint(equalToConstant: view.bounds.height).isActive = true
-        let separator = separatorView(localizedString("Connectivity history"), origin: NSPoint(x: 0, y: 30), width: self.frame.width)
-        let container: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: separator.frame.origin.y))
+        
+        let latencyBox = NSView(frame: NSRect(x: 0, y: gridHeight + spacing, width: self.frame.width, height: latencyHeight))
+        latencyBox.wantsLayer = true
+        latencyBox.layer?.backgroundColor = NSColor.lightGray.withAlphaComponent(0.1).cgColor
+        latencyBox.layer?.cornerRadius = Constants.Popup.radius
+        let latency = LineChartView(
+            frame: NSRect(x: 0, y: 1, width: latencyBox.frame.width, height: latencyBox.frame.height - 2),
+            num: self.chartHistory, suffix: " ms", color: .systemTeal, scale: .linear
+        )
+        latency.setMinMax(true)
+        latency.setToolTipFunc { Self.formatLatency($0.value) }
+        latency.setAccessibilityLabel(localizedString("Latency history"))
+        latencyBox.addSubview(latency)
+        self.latencyChart = latency
+        
+        let container: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: gridHeight))
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.lightGray.withAlphaComponent(0.1).cgColor
         container.layer?.cornerRadius = 3
@@ -245,10 +305,32 @@ internal class Popup: PopupWrapper {
         container.addSubview(chart)
         self.connectivityChart = chart
         
-        view.addSubview(separator)
+        view.addSubview(latencyBox)
         view.addSubview(container)
+        section.addArrangedSubview(view)
         
-        return view
+        self.connectivityChartContainer = view
+        self.connectivitySection = section
+        if !self.connectivityHistory.isShown {
+            view.removeFromSuperview()
+        }
+        
+        return section
+    }
+    
+    private static func formatLatency(_ value: Double) -> String {
+        value < 10 ? "\(value.rounded(toPlaces: 1)) ms" : "\(Int(value.rounded())) ms"
+    }
+    
+    private func connectivityHistoryChanged(_ history: HistoryRecording) {
+        guard let section = self.connectivitySection, let charts = self.connectivityChartContainer else { return }
+        if history.isShown, charts.superview == nil {
+            section.addArrangedSubview(charts)
+        } else if !history.isShown, charts.superview != nil {
+            charts.removeFromSuperview()
+            self.latencyChart?.clear()
+        }
+        self.recalculateHeight()
     }
     
     private func initDetails() -> NSView {
@@ -419,7 +501,7 @@ internal class Popup: PopupWrapper {
     public func usageCallback(_ value: Network_Usage) {
         self.apply(value, to: self.usageCache, render: self.renderUsage)
         
-        if let chart = self.chart {
+        if let chart = self.chart, self.usageHistory.shouldRecord(visible: self.isShown) {
             chart.setBase(self.base)
             chart.setSpeedUnit(self.speedUnit)
             chart.addValue(upload: Double(value.bandwidth.upload), download: Double(value.bandwidth.download))
@@ -632,8 +714,13 @@ internal class Popup: PopupWrapper {
         
         self.apply(value, to: self.connectivityCache, render: self.renderConnectivity)
         
-        if let value, let chart = self.connectivityChart {
-            chart.addValue(value.status)
+        // Hidden charts record only when they keep history in the background; otherwise they show a gap.
+        guard let value, self.connectivityHistory.shouldRecord(visible: self.isShown) else { return }
+        self.connectivityChart?.addValue(value.status)
+        if value.status {
+            self.latencyChart?.addValue(DoubleValue(value.latency))
+        } else {
+            self.latencyChart?.addGap()
         }
     }
     
@@ -778,6 +865,7 @@ internal class Popup: PopupWrapper {
         self.chartHistory = value
         Store.shared.set(key: "\(self.title)_chartHistory", value: value)
         self.chart?.reinit(self.chartHistory)
+        self.latencyChart?.reinit(self.chartHistory)
     }
     @objc private func toggleChartScale(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String,

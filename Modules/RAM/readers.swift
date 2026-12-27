@@ -122,6 +122,13 @@ public class ProcessReader: Reader<[TopProcess]> {
         get { Store.shared.bool(key: "\(self.title)_combinedProcesses", defaultValue: false) }
     }
     
+    // `top` sees every process but costs about 0.2 s of CPU per run, so it runs only every few
+    // seconds. The user's own processes are refreshed from the kernel on each tick.
+    private let listLock = NSLock()
+    private var list: [Int: TopProcess] = [:]
+    private var lastScan: TimeInterval = 0
+    private let scanInterval: TimeInterval = 5
+    
     private typealias dynGetResponsiblePidFuncType = @convention(c) (CInt) -> CInt
     
     public override func setup() {
@@ -135,47 +142,21 @@ public class ProcessReader: Reader<[TopProcess]> {
             return
         }
         
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/top")
-        if self.combinedProcesses {
-            task.arguments = ["-l", "1", "-o", "mem", "-stats", "pid,command,mem"]
-        } else {
-            task.arguments = ["-l", "1", "-o", "mem", "-n", "\(self.numberOfProcesses)", "-stats", "pid,command,mem"]
+        self.listLock.lock()
+        defer { self.listLock.unlock() }
+        
+        let now = ProcessInfo.processInfo.systemUptime
+        if self.list.isEmpty || now - self.lastScan >= self.scanInterval, let scanned = self.scan() {
+            self.list = scanned
+            self.lastScan = now
         }
+        self.refreshLocal()
         
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        
-        defer {
-            outputPipe.fileHandleForReading.closeFile()
-            errorPipe.fileHandleForReading.closeFile()
-        }
-        
-        task.standardOutput = outputPipe
-        task.standardError = errorPipe
-        
-        do {
-            try task.run()
-        } catch let err {
-            error("top(): \(err.localizedDescription)", log: self.log)
-            return
-        }
-        
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-        // swiftlint:disable:next optional_data_string_conversion
-        let output = String(decoding: outputData, as: UTF8.self)
-        _ = String(data: errorData, encoding: .utf8)
-        guard !output.isEmpty else { return }
-        
-        var processes: [TopProcess] = []
-        output.enumerateLines { (line, _) in
-            if line.matches("^\\d+\\** +.* +\\d+[A-Z]*\\+?\\-? *$") {
-                processes.append(ProcessReader.parseProcess(line))
-            }
-        }
+        var processes = self.list.values.sorted { $0.usage > $1.usage }
+        guard !processes.isEmpty else { return }
         
         if !self.combinedProcesses {
+            processes = processes.prefix(self.numberOfProcesses).map { ProcessReader.resolveName($0) }
             self.callback(processes)
             return
         }
@@ -202,7 +183,7 @@ public class ProcessReader: Reader<[TopProcess]> {
                let appName = app.localizedName {
                 name = appName
             } else {
-                name = firstProcess.name
+                name = ProcessReader.resolveName(firstProcess).name
             }
             
             result.append(TopProcess(
@@ -214,6 +195,79 @@ public class ProcessReader: Reader<[TopProcess]> {
         
         result.sort { $0.usage > $1.usage }
         self.callback(Array(result.prefix(self.numberOfProcesses)))
+    }
+    
+    private func scan() -> [Int: TopProcess]? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/top")
+        task.arguments = ["-l", "1", "-o", "mem", "-stats", "pid,command,mem"]
+        
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        
+        defer {
+            outputPipe.fileHandleForReading.closeFile()
+            errorPipe.fileHandleForReading.closeFile()
+        }
+        
+        task.standardOutput = outputPipe
+        task.standardError = errorPipe
+        
+        do {
+            try task.run()
+        } catch let err {
+            error("top(): \(err.localizedDescription)", log: self.log)
+            return nil
+        }
+        
+        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        _ = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        // swiftlint:disable:next optional_data_string_conversion
+        let output = String(decoding: outputData, as: UTF8.self)
+        
+        var processes: [Int: TopProcess] = [:]
+        output.enumerateLines { (line, _) in
+            if line.matches("^\\d+\\** +.* +\\d+[A-Z]*\\+?\\-? *$") {
+                let process = ProcessReader.parseProcess(line, resolve: false)
+                processes[process.pid] = process
+            }
+        }
+        return processes.isEmpty ? nil : processes
+    }
+    
+    private func refreshLocal() {
+        var alive: Set<Int> = []
+        for pid in LocalProcesses.pids() {
+            let key = Int(pid)
+            alive.insert(key)
+            guard let info = LocalProcesses.usage(pid) else { continue }
+            let usage = ProcessReader.displayUsage(mebibytes: Double(info.ri_phys_footprint) / (1024 * 1024))
+            if let name = self.list[key]?.name ?? LocalProcesses.name(pid) {
+                self.list[key] = TopProcess(pid: key, name: name, usage: usage)
+            }
+        }
+        if !alive.isEmpty {
+            // pid 0, the kernel, is not listed
+            self.list = self.list.filter { $0.key == 0 || alive.contains($0.key) }
+        }
+    }
+    
+    /// The same scale `parseProcess` applies to `top`'s memory column, which is the footprint in MiB
+    /// ("1616M", rescaled when it has four digits) and in whole GiB from 10 GiB ("12G", not rescaled).
+    private static func displayUsage(mebibytes: Double) -> Double {
+        (mebibytes >= 1000 && mebibytes < 10_000 ? mebibytes / 1024 * 1000 : mebibytes) * Double(1000 * 1000)
+    }
+    
+    /// Looks up the app's display name. Done only for rows that are shown.
+    private static func resolveName(_ process: TopProcess) -> TopProcess {
+        var name = process.name
+        if let app = NSRunningApplication(processIdentifier: pid_t(process.pid)), let n = app.localizedName {
+            name = n
+        }
+        if process.name.contains("com.apple.Virtua") && name.contains("Docker") {
+            name = "Docker"
+        }
+        return TopProcess(pid: process.pid, name: name, usage: process.usage)
     }
     
     private static let dynGetResponsiblePidFunc: UnsafeMutableRawPointer? = {
@@ -235,7 +289,7 @@ public class ProcessReader: Reader<[TopProcess]> {
         return Int(responsiblePid)
     }
     
-    static public func parseProcess(_ raw: String) -> TopProcess {
+    static public func parseProcess(_ raw: String, resolve: Bool = true) -> TopProcess {
         var str = raw.trimmingCharacters(in: .whitespaces)
         let pidString = str.find(pattern: "^\\d+")
         
@@ -254,13 +308,10 @@ public class ProcessReader: Reader<[TopProcess]> {
             arr.removeLast()
         }
         
-        var command = arr.joined(separator: " ")
+        let command = arr.joined(separator: " ")
             .replacingOccurrences(of: pidString, with: "")
             .trimmingCharacters(in: .whitespaces)
-        
-        if let regex = try? NSRegularExpression(pattern: " (\\+|\\-)*$", options: .caseInsensitive) {
-            command = regex.stringByReplacingMatches(in: command, options: [], range: NSRange(location: 0, length: command.count), withTemplate: "")
-        }
+            .removedRegexMatches(pattern: " (\\+|\\-)*$")
         
         let pid = Int(pidString.filter("01234567890.".contains)) ?? 0
         var usage = Double(usageString.filter("01234567890.".contains)) ?? 0
@@ -273,15 +324,7 @@ public class ProcessReader: Reader<[TopProcess]> {
             usage *= 1000
         }
         
-        var name: String = command
-        if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
-            name = n
-        }
-        
-        if command.contains("com.apple.Virtua") && name.contains("Docker") {
-            name = "Docker"
-        }
-        
-        return TopProcess(pid: pid, name: name, usage: usage * Double(1000 * 1000))
+        let process = TopProcess(pid: pid, name: command, usage: usage * Double(1000 * 1000))
+        return resolve ? ProcessReader.resolveName(process) : process
     }
 }

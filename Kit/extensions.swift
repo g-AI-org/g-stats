@@ -230,7 +230,9 @@ extension String: @retroactive LocalizedError {
     }
     
     public func matches(_ regex: String) -> Bool {
-        return self.range(of: regex, options: .regularExpression, range: nil, locale: nil) != nil
+        // compiled once per pattern; callers match many lines against the same one
+        guard let regex = RegexCache.shared.regex(regex) else { return false }
+        return regex.firstMatch(in: self, options: [], range: NSRange(self.startIndex..., in: self)) != nil
     }
     
     public func removedRegexMatches(pattern: String, replaceWith: String = "") -> String {
@@ -394,7 +396,7 @@ public extension NSView {
         return select
     }
     
-    func colorSelectView(action: Selector, items: [SColor], selected: String) -> NSView {
+    func colorSelectView(action: Selector, items: [SColor], selected: String) -> SColorSelectView {
         return SColorSelectView(target: self, action: action, items: items, selected: selected)
     }
     
@@ -469,7 +471,7 @@ public extension NSView {
     }
 }
 
-private class SColorSelectView: NSStackView {
+public final class SColorSelectView: NSStackView {
     private static let customKey = "custom"
     
     private weak var callbackTarget: NSObject?
@@ -510,6 +512,14 @@ private class SColorSelectView: NSStackView {
     
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    public func setSelection(_ color: SColor) {
+        let key = color.isCustom ? Self.customKey : color.key
+        self.colorWell.deactivate()
+        self.colorWell.color = color.additional as? NSColor ?? .controlAccentColor
+        self.select.select(self.select.itemArray.first { $0.representedObject as? String == key })
+        self.updateMenuState(selectedKey: key)
     }
     
     private func menu(items: [SColor], selected: SColor) -> NSMenu {

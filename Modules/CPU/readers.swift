@@ -59,9 +59,7 @@ internal class LoadReader: Reader<CPU_Load> {
                     
                     let inUse = UInt64(user) + UInt64(system) + UInt64(nice)
                     let total = inUse + UInt64(idle)
-                    if total != 0 {
-                        self.usagePerCore.append(min(1, Double(inUse) / Double(total)))
-                    }
+                    self.usagePerCore.append(total == 0 ? 0 : min(1, Double(inUse) / Double(total)))
                 }
             }
             let showHyperthratedCores = Store.shared.bool(key: "CPU_hyperhreading", defaultValue: false)
@@ -319,15 +317,6 @@ public class FrequencyReader: Reader<CPU_Frequency> {
     private var subscription: IOReportSubscriptionRef? = nil
     private var prev: (samples: CFDictionary, time: TimeInterval)? = nil
     
-    private let measurementCount: Int = 4
-    private let isReadingQueue = DispatchQueue(label: "com.example.isReadingQueue")
-    
-    private var _isReading: Bool = false
-    private var isReading: Bool {
-        get { self.isReadingQueue.sync { self._isReading } }
-        set { self.isReadingQueue.sync { self._isReading = newValue } }
-    }
-    
     private struct IOSample {
         let group: String
         let subGroup: String
@@ -352,72 +341,56 @@ public class FrequencyReader: Reader<CPU_Frequency> {
     }
     
     public override func read() {
-        guard !self.isReading, !self.eCoreFreqs.isEmpty || !self.pCoreFreqs.isEmpty || !self.sCoreFreqs.isEmpty, self.channels != nil, self.subscription != nil else { return }
-        self.isReading = true
+        guard !self.eCoreFreqs.isEmpty || !self.pCoreFreqs.isEmpty || !self.sCoreFreqs.isEmpty, self.channels != nil, self.subscription != nil else { return }
         let minECoreFreq = Double(self.eCoreFreqs.min() ?? 0)
         let minPCoreFreq = Double(self.pCoreFreqs.min() ?? 0)
         let minSCoreFreq = Double(self.sCoreFreqs.min() ?? 0)
         
-        Task {
-            var eCores: [Double] = []
-            var sCores: [Double] = []
-            var pCores: [Double] = []
-            
-            for (samples, _) in await self.getSamples() {
-                var eCore: [Double] = []
-                var pCore: [Double] = []
-                var sCore: [Double] = []
-                
-                for sample in samples {
-                    guard sample.group == "CPU Stats" else { continue }
-                    if sample.channel.contains("ECPU"), let frequency = self.calculateFrequencies(dict: sample.delta, freqs: self.eCoreFreqs) {
-                        eCore.append(frequency)
-                    }
-                    if sample.channel.contains(self.sCoreCount == 0 ? "PCPU" : "MCPU"), let frequency = self.calculateFrequencies(dict: sample.delta, freqs: self.pCoreFreqs) {
-                        pCore.append(frequency)
-                    }
-                    if self.sCoreCount != 0 {
-                        if sample.channel.contains("PCPU"), let frequency = self.calculateFrequencies(dict: sample.delta, freqs: self.sCoreFreqs) {
-                            sCore.append(frequency)
-                        }
-                    }
-                }
-                
-                if !eCore.isEmpty {
-                    eCores.append(max(eCore.reduce(0.0, +) / Double(eCore.count), minECoreFreq))
-                }
-                if !pCore.isEmpty {
-                    pCores.append(max(pCore.reduce(0.0, +) / Double(pCore.count), minPCoreFreq))
-                }
-                if !sCore.isEmpty {
-                    sCores.append(max(sCore.reduce(0.0, +) / Double(sCore.count), minSCoreFreq))
+        guard let samples = self.getSamples() else { return }
+        var eCore: [Double] = []
+        var pCore: [Double] = []
+        var sCore: [Double] = []
+        
+        for sample in samples {
+            guard sample.group == "CPU Stats" else { continue }
+            if sample.channel.contains("ECPU"), let frequency = self.calculateFrequencies(dict: sample.delta, freqs: self.eCoreFreqs) {
+                eCore.append(frequency)
+            }
+            if sample.channel.contains(self.sCoreCount == 0 ? "PCPU" : "MCPU"), let frequency = self.calculateFrequencies(dict: sample.delta, freqs: self.pCoreFreqs) {
+                pCore.append(frequency)
+            }
+            if self.sCoreCount != 0 {
+                if sample.channel.contains("PCPU"), let frequency = self.calculateFrequencies(dict: sample.delta, freqs: self.sCoreFreqs) {
+                    sCore.append(frequency)
                 }
             }
-            
-            let eFreq: Double? = eCores.isEmpty ? nil : eCores.reduce(0, +) / Double(eCores.count)
-            let pFreq: Double? = pCores.isEmpty ? nil : pCores.reduce(0, +) / Double(pCores.count)
-            let sFreq: Double? = sCores.isEmpty ? nil : sCores.reduce(0, +) / Double(sCores.count)
-            
-            var activeCores: Double = 0
-            var totalFreq: Double = 0
-            
-            if let freq = eFreq {
-                activeCores += self.eCoreCount
-                totalFreq += freq * self.eCoreCount
-            }
-            if let freq = pFreq {
-                activeCores += self.pCoreCount
-                totalFreq += freq * self.pCoreCount
-            }
-            if let freq = sFreq {
-                activeCores += self.sCoreCount
-                totalFreq += freq * self.sCoreCount
-            }
-            let value: Double? = activeCores > 0 ? totalFreq / activeCores : nil
-            
-            self.callback(CPU_Frequency(value: value, eCore: eFreq, pCore: pFreq, sCore: sFreq))
-            self.isReading = false
         }
+        
+        func average(_ list: [Double], atLeast minimum: Double) -> Double? {
+            list.isEmpty ? nil : max(list.reduce(0.0, +) / Double(list.count), minimum)
+        }
+        let eFreq = average(eCore, atLeast: minECoreFreq)
+        let pFreq = average(pCore, atLeast: minPCoreFreq)
+        let sFreq = average(sCore, atLeast: minSCoreFreq)
+        
+        var activeCores: Double = 0
+        var totalFreq: Double = 0
+        
+        if let freq = eFreq {
+            activeCores += self.eCoreCount
+            totalFreq += freq * self.eCoreCount
+        }
+        if let freq = pFreq {
+            activeCores += self.pCoreCount
+            totalFreq += freq * self.pCoreCount
+        }
+        if let freq = sFreq {
+            activeCores += self.sCoreCount
+            totalFreq += freq * self.sCoreCount
+        }
+        let value: Double? = activeCores > 0 ? totalFreq / activeCores : nil
+        
+        self.callback(CPU_Frequency(value: value, eCore: eFreq, pCore: pFreq, sCore: sFreq))
     }
     
     private func calculateFrequencies(dict: CFDictionary, freqs: [Int32]) -> Double? {
@@ -478,41 +451,28 @@ public class FrequencyReader: Reader<CPU_Frequency> {
         return channel
     }
     
-    private func getSamples() async -> [([IOSample], TimeInterval)] {
-        let duration = 500
-        let step = UInt64(duration / self.measurementCount)
-        var samples = [([IOSample], TimeInterval)]()
-        guard let initialSample = self.getSample() else { return samples }
-        var prev = self.prev ?? initialSample
-        
-        for _ in 0..<self.measurementCount {
-            let milliseconds = UInt64(step) * 1_000_000
-            do {
-                try await Task.sleep(nanoseconds: milliseconds)
-            } catch {
-                if Task.isCancelled { return [] }
-                continue
-            }
-            
-            guard let next = self.getSample() else { continue }
-            
-            if let diffCF = IOReportCreateSamplesDelta(prev.samples, next.samples, nil) {
-                let diff = diffCF.takeRetainedValue()
-                let elapsed = next.time - prev.time
-                samples.append((self.collectIOSamples(data: diff), max(elapsed, TimeInterval(1))))
-            }
-            prev = next
+    /// The residency change since the previous tick. The first read, or one after a pause, has no
+    /// recent baseline, so it measures a short window to show a value at once.
+    private func getSamples() -> [IOSample]? {
+        var baseline = self.prev
+        if let last = baseline, ProcessInfo.processInfo.systemUptime - last.time > max(self.interval ?? 1, 1) * 2 {
+            baseline = nil
         }
-        
-        self.prev = prev
-        return samples
+        if baseline == nil {
+            baseline = self.getSample()
+            Thread.sleep(forTimeInterval: 0.125)
+        }
+        guard let baseline, let next = self.getSample() else { return nil }
+        self.prev = next
+        guard let delta = IOReportCreateSamplesDelta(baseline.samples, next.samples, nil)?.takeRetainedValue() else { return nil }
+        return self.collectIOSamples(data: delta)
     }
     
     private func getSample() -> (samples: CFDictionary, time: TimeInterval)? {
         guard let sample = IOReportCreateSamples(self.subscription, self.channels, nil)?.takeRetainedValue() else {
             return nil
         }
-        return (sample, Date().timeIntervalSince1970)
+        return (sample, ProcessInfo.processInfo.systemUptime)
     }
     
     private func collectIOSamples(data: CFDictionary) -> [IOSample] {
@@ -538,6 +498,228 @@ public class FrequencyReader: Reader<CPU_Frequency> {
         }
         
         return samples
+    }
+}
+
+/// Average power in watts over the reporting interval.
+public struct ComputePowerSample: Sendable {
+    public let gpu: Double?
+    public let efficiency: Double?
+    public let performance: Double?
+    public let superCores: Double?
+    public let cpuPowerIsEstimated: Bool
+}
+
+/// Samples the GPU and CPU power domains. Create and read from a single queue.
+public final class ComputePowerReader {
+    private enum Domain: Hashable {
+        case gpu, efficiency, performance, superCores
+    }
+
+    private enum Measurement {
+        case energy(joulesPerTick: Double)
+        case powerHistogram
+
+        func watts(from sample: CFDictionary, elapsed: TimeInterval) -> Double? {
+            switch self {
+            case .energy(let joulesPerTick):
+                let ticks = IOReportSimpleGetIntegerValue(sample, 0)
+                guard ticks >= 0 else { return nil }
+                return Double(ticks) * joulesPerTick / elapsed
+            case .powerHistogram:
+                let count = IOReportStateGetCount(sample)
+                guard count > 1 else { return nil }
+                var events = 0.0
+                var weightedWatts = 0.0
+                // Use the PMP watt bins as documented in macmon's power fallback.
+                // https://github.com/vladkens/macmon/blob/main/src/fallback.rs
+                for index in 0..<count {
+                    let residency = IOReportStateGetResidency(sample, index)
+                    guard residency >= 0,
+                          let name = IOReportStateGetNameForIndex(sample, index)?.takeUnretainedValue() as String?,
+                          name.hasSuffix("W"),
+                          let watts = Double(name.dropLast().trimmingCharacters(in: .whitespaces)),
+                          watts.isFinite, watts >= 0 else { return nil }
+                    events += Double(residency)
+                    // The lowest bin includes the idle state.
+                    if index > 0 {
+                        weightedWatts += watts * Double(residency)
+                    }
+                }
+                return events > 0 ? weightedWatts / events : 0
+            }
+        }
+    }
+
+    private struct ChannelID: Hashable {
+        let group: String
+        let name: String
+
+        init?(_ channel: CFDictionary) {
+            guard let group = IOReportChannelGetGroup(channel)?.takeUnretainedValue() as String?,
+                  let name = IOReportChannelGetChannelName(channel)?.takeUnretainedValue() as String? else { return nil }
+            self.group = group
+            self.name = name
+        }
+    }
+
+    private struct Channel {
+        let domain: Domain
+        let measurement: Measurement
+    }
+
+    private static let channelKey = "IOReportChannels" as CFString
+
+    private let channels: CFMutableDictionary
+    private let subscription: IOReportSubscriptionRef
+    private let measurements: [ChannelID: Channel]
+    private let cpuPowerIsEstimated: Bool
+    private var previous: (sample: CFDictionary, time: TimeInterval)?
+
+    public init?() {
+        #if arch(arm64)
+        let platform = SystemKit.shared.device.platform
+        let cpu = SystemKit.shared.device.info.cpu
+        let hasSuperCores = cpu?.sCores.map { $0 > 0 } ?? (platform?.isNewerThanOrEqual(.m5) ?? false)
+        // macOS 27's named CPU energy registers can stall for unentitled apps.
+        let usePowerHistograms = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+
+        let selected = NSMutableArray()
+        var measurements: [ChannelID: Channel] = [:]
+        guard let energy = IOReportCopyChannelsInGroup("Energy Model" as CFString, nil, 0, 0, 0)?.takeRetainedValue() else { return nil }
+        for item in Self.items(in: energy) {
+            guard let id = ChannelID(item), IOReportChannelGetFormat(item) == 1,
+                  let unit = IOReportChannelGetUnitLabel(item)?.takeUnretainedValue() as String?,
+                  let joulesPerTick = Self.joulesPerTick(unit) else { continue }
+            let domain = id.name == "GPU Energy" ? Domain.gpu :
+                (usePowerHistograms ? nil : Self.energyDomain(id.name, hasSuperCores: hasSuperCores))
+            guard let domain else { continue }
+            selected.add(item)
+            measurements[id] = Channel(domain: domain, measurement: .energy(joulesPerTick: joulesPerTick))
+        }
+
+        if usePowerHistograms {
+            // A single-die machine can publish PMP or PMP0. Ultra hardware can publish one group per die.
+            for group in ["PMP", "PMP0", "PMP1"] {
+                guard let report = IOReportCopyChannelsInGroup(group as CFString, "Energy" as CFString, 0, 0, 0)?.takeRetainedValue() else { continue }
+                var foundCluster = false
+                for item in Self.items(in: report) {
+                    guard let id = ChannelID(item), IOReportChannelGetFormat(item) == 2,
+                          let domain = Self.histogramDomain(id.name, hasSuperCores: hasSuperCores,
+                                                            hasSharedHighPowerCluster: platform == .m6) else { continue }
+                    selected.add(item)
+                    measurements[id] = Channel(domain: domain, measurement: .powerHistogram)
+                    foundCluster = true
+                }
+                if foundCluster && group == "PMP" { break }
+            }
+        }
+
+        let domains = Set(measurements.values.map(\.domain))
+        guard domains.contains(.gpu), domains.count > 1,
+              let channels = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, energy) else { return nil }
+        CFDictionarySetValue(channels, Unmanaged.passUnretained(Self.channelKey).toOpaque(), Unmanaged.passUnretained(selected).toOpaque())
+        var subscribed: Unmanaged<CFMutableDictionary>?
+        guard let subscription = IOReportCreateSubscription(nil, channels, &subscribed, 0, nil) else {
+            subscribed?.release()
+            return nil
+        }
+        let activeChannels = subscribed?.takeRetainedValue() ?? channels
+        let activeIDs = Set(Self.items(in: activeChannels).compactMap(ChannelID.init))
+        let activeMeasurements = measurements.filter { activeIDs.contains($0.key) }
+        let activeDomains = Set(activeMeasurements.values.map(\.domain))
+        guard activeDomains.contains(.gpu), activeDomains.count > 1 else {
+            Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(subscription)).release()
+            return nil
+        }
+        self.subscription = subscription
+        self.channels = activeChannels
+        self.measurements = activeMeasurements
+        self.cpuPowerIsEstimated = usePowerHistograms
+        #else
+        return nil
+        #endif
+    }
+
+    deinit {
+        Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(self.subscription)).release()
+    }
+
+    /// The first read, and the first after a pause, establishes the energy baseline.
+    public func read() -> ComputePowerSample? {
+        guard let current = IOReportCreateSamples(self.subscription, self.channels, nil)?.takeRetainedValue() else {
+            self.previous = nil
+            return nil
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let previous = self.previous
+        self.previous = (current, now)
+        // Across a pause, the delta would be the average over the whole gap, not the current power.
+        guard let previous, now > previous.time, now - previous.time <= 3,
+              let delta = IOReportCreateSamplesDelta(previous.sample, current, nil)?.takeRetainedValue() else { return nil }
+
+        var watts: [Domain: Double] = [:]
+        let channels = Self.items(in: delta)
+        var readChannels: Set<ChannelID> = []
+        for item in channels {
+            guard let id = ChannelID(item), let channel = self.measurements[id],
+                  let value = channel.measurement.watts(from: item, elapsed: now - previous.time) else { continue }
+            readChannels.insert(id)
+            watts[channel.domain, default: 0] += value
+        }
+        // Leave a domain unavailable if a cluster on that domain could not be sampled.
+        for (id, channel) in self.measurements where !readChannels.contains(id) {
+            watts.removeValue(forKey: channel.domain)
+        }
+        guard !watts.isEmpty else { return nil }
+        return ComputePowerSample(gpu: watts[.gpu], efficiency: watts[.efficiency],
+                                  performance: watts[.performance], superCores: watts[.superCores],
+                                  cpuPowerIsEstimated: self.cpuPowerIsEstimated)
+    }
+
+    private static func items(in report: CFDictionary) -> [CFDictionary] {
+        guard let list = CFDictionaryGetValue(report, Unmanaged.passUnretained(Self.channelKey).toOpaque()) else { return [] }
+        let array = Unmanaged<CFArray>.fromOpaque(list).takeUnretainedValue()
+        return (0..<CFArrayGetCount(array)).compactMap {
+            CFArrayGetValueAtIndex(array, $0).map { Unmanaged<CFDictionary>.fromOpaque($0).takeUnretainedValue() }
+        }
+    }
+
+    private static func joulesPerTick(_ unit: String) -> Double? {
+        switch unit.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "j": return 1
+        case "mj": return 1e-3
+        case "uj", "µj", "μj": return 1e-6
+        case "nj": return 1e-9
+        case "pj": return 1e-12
+        default: return nil
+        }
+    }
+
+    private static func energyDomain(_ name: String, hasSuperCores: Bool) -> Domain? {
+        let cluster = name.replacingOccurrences(of: "^DIE_[0-9]+_", with: "", options: .regularExpression)
+        if cluster == "ECPU" || cluster.range(of: "^EACC[0-9]*_CPU$", options: .regularExpression) != nil {
+            return .efficiency
+        }
+        if cluster == "PCPU" || cluster.range(of: "^PACC[0-9]*_CPU$", options: .regularExpression) != nil {
+            return hasSuperCores ? .superCores : .performance
+        }
+        if hasSuperCores, cluster.range(of: "^MCPU[0-9]*$", options: .regularExpression) != nil {
+            return .performance
+        }
+        return nil
+    }
+
+    private static func histogramDomain(_ name: String, hasSuperCores: Bool, hasSharedHighPowerCluster: Bool) -> Domain? {
+        let cluster = name.hasSuffix(" SRAM") ? name.dropLast(5) : name[...]
+        guard cluster.dropFirst(4).allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        switch cluster.prefix(4) {
+        case "EACC": return .efficiency
+        case "MACC": return .performance
+        // In the base M6 a PACC cluster mixes Performance and Super cores.
+        case "PACC" where !hasSharedHighPowerCluster: return hasSuperCores ? .superCores : .performance
+        default: return nil
+        }
     }
 }
 
@@ -589,47 +771,22 @@ public class AverageLoadReader: Reader<CPU_AverageLoad> {
     private var load: CPU_AverageLoad = CPU_AverageLoad()
     
     public override func setup() {
-        self.popup = false
+        // Shown in the popup and the settings preview; Stats Remote adds demand when it publishes.
+        self.popup = true
+        self.preview = true
         self.setInterval(15)
     }
     
     public override func read() {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/uptime")
+        // The kernel's load averages, without spawning `uptime` and parsing its output.
+        var values = [Double](repeating: 0, count: 3)
+        guard getloadavg(&values, 3) == 3 else { return }
         
-        let outputPipe = Pipe()
-        defer {
-            outputPipe.fileHandleForReading.closeFile()
-        }
-        task.standardOutput = outputPipe
-        
-        do {
-            try task.run()
-        } catch let err {
-            error("error read uptime: \(err.localizedDescription)", log: self.log)
-            return
-        }
-        
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        guard let raw = String(data: outputData, encoding: .utf8), let line = raw.split(separator: "\n").first else {
-            return
-        }
-        
-        let str = line.trimmingCharacters(in: .whitespaces)
-        let strFind = str.findAndCrop(pattern: "(\\d+(.|,)\\d+ *){3}$")
-        let strArr = strFind.cropped.split(separator: " ")
-        guard strArr.count == 3 else { return }
-        
-        var list: [Double] = []
-        strArr.forEach { (n: Substring) in
-            let value = Double(n.replacingOccurrences(of: ",", with: ".")) ?? 0
-            list.append(value)
-        }
-        guard list.count == 3 else { return }
-        
-        self.load.load1 = list[0]
-        self.load.load5 = list[1]
-        self.load.load15 = list[2]
+        // two decimals, as `uptime` reports them
+        values = values.map { ($0 * 100).rounded() / 100 }
+        self.load.load1 = values[0]
+        self.load.load5 = values[1]
+        self.load.load15 = values[2]
         
         self.callback(self.load)
     }

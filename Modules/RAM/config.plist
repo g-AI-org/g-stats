@@ -20,7 +20,7 @@
 		<key>mini</key>
 		<dict>
 			<key>Default</key>
-			<true/>
+			<false/>
 			<key>Preview</key>
 			<dict>
 				<key>Value</key>
@@ -117,6 +117,13 @@
 			<false/>
 			<key>Order</key>
 			<integer>9</integer>
+		</dict>
+		<key>streamgraph</key>
+		<dict>
+			<key>Default</key>
+			<true/>
+			<key>Order</key>
+			<integer>10</integer>
 		</dict>
 	</dict>
 	<key>Settings</key>

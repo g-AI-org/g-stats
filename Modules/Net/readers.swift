@@ -110,24 +110,49 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     
     private let virtualInterfacePrefixes = ["utun", "ipsec", "ppp", "tun", "tap", "gif", "stf", "wg"]
     
+    /// The primary interface from configd, kept for 10 s and dropped when reachability changes, so
+    /// a read does not ask configd once per interface it walks.
+    private let primaryLock = NSLock()
+    private var primaryCache: (name: String, at: TimeInterval)? = nil
+    
     private var primaryInterface: String {
-        get {
-            guard let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString), let name = global["PrimaryInterface"] as? String else {
-                return ""
-            }
-            if self.isVirtualInterface(name), let physical = self.physicalInterface() {
-                return physical
-            }
-            return name
+        let now = ProcessInfo.processInfo.systemUptime
+        self.primaryLock.lock()
+        if let cache = self.primaryCache, now - cache.at < 10 {
+            self.primaryLock.unlock()
+            return cache.name
         }
+        self.primaryLock.unlock()
+        
+        var name = ""
+        if let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString), let primary = global["PrimaryInterface"] as? String {
+            name = primary
+            if self.isVirtualInterface(name), let physical = self.physicalInterface() {
+                name = physical
+            }
+        }
+        
+        self.primaryLock.lock()
+        self.primaryCache = (name, now)
+        self.primaryLock.unlock()
+        return name
     }
     
+    private func invalidatePrimaryInterface() {
+        self.primaryLock.lock()
+        self.primaryCache = nil
+        self.primaryLock.unlock()
+    }
+    
+    /// The interface chosen in settings, or the primary one with autodetection.
     private var interfaceID: String {
-        get { Store.shared.string(key: "Network_interface", defaultValue: self.primaryInterface) }
-        set { Store.shared.set(key: "Network_interface", value: newValue) }
+        let selected = Store.shared.string(key: "Network_interface", defaultValue: "")
+        return selected.isEmpty ? self.primaryInterface : selected
     }
     private var lastInterfaceID: String = ""
-    
+    /// When the counters were last read. Reads run one at a time on the reader's queue.
+    private var lastReadUptime: TimeInterval? = nil
+
     private func isVirtualInterface(_ name: String) -> Bool {
         return self.virtualInterfacePrefixes.contains(where: { name.hasPrefix($0) })
     }
@@ -168,6 +193,19 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         get { Store.shared.string(key: "Network_reader", defaultValue: "interface") }
     }
     
+    /// Set by the reachability callback and applied by the next read, so the usage value is only
+    /// changed on the reader's queue.
+    private var _resetPending: Bool = false
+    private var resetPending: Bool {
+        get { self.variablesQueue.sync { self._resetPending } }
+        set { self.variablesQueue.sync { self._resetPending = newValue } }
+    }
+    
+    /// When the link rate was last stored on `_usage.interface`. The rate is re-read from CoreWLAN or
+    /// the Ethernet media at most every 10 s, and at once for a newly detected interface. Guarded by
+    /// `variablesQueue`.
+    private var _transmitRateReadAt: TimeInterval? = nil
+    
     private var vpnConnection: Bool {
         if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any], let scopes = settings["__SCOPED__"] as? [String: Any] {
             return !scopes.filter({ $0.key.contains("tap") || $0.key.contains("tun") || $0.key.contains("ppp") || $0.key.contains("ipsec") || $0.key.contains("ipsec0")}).isEmpty
@@ -206,6 +244,50 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     
     private var lastDetailsReadTS: Date = .distantPast
     
+    private let detailsWatchLock = NSLock()
+    private var _detailsWatched: Bool = true
+    /// Whether something on screen shows interface details (names, DNS, Wi-Fi), so they refresh every
+    /// 15 seconds. Otherwise they refresh only when the interface, reachability or SSID changes.
+    public var detailsWatched: Bool {
+        get {
+            self.detailsWatchLock.lock()
+            defer { self.detailsWatchLock.unlock() }
+            return self._detailsWatched
+        }
+        set {
+            self.detailsWatchLock.lock()
+            self._detailsWatched = newValue
+            self.detailsWatchLock.unlock()
+        }
+    }
+    
+    private var _publicIPWatched: Bool = true
+    private var publicIPPending: Bool = false
+    /// Whether anything shows or acts on the public IP. Otherwise a due lookup is only remembered,
+    /// and runs as soon as something starts watching.
+    public var publicIPWatched: Bool {
+        get {
+            self.detailsWatchLock.lock()
+            defer { self.detailsWatchLock.unlock() }
+            return self._publicIPWatched
+        }
+        set {
+            self.detailsWatchLock.lock()
+            self._publicIPWatched = newValue
+            let fetch = newValue && self.publicIPPending
+            if fetch { self.publicIPPending = false }
+            self.detailsWatchLock.unlock()
+            if fetch { self.getPublicIP() }
+        }
+    }
+    
+    private func deferPublicIP() -> Bool {
+        self.detailsWatchLock.lock()
+        defer { self.detailsWatchLock.unlock() }
+        self.publicIPPending = !self._publicIPWatched
+        return self.publicIPPending
+    }
+    
     private let detailsQueue = DispatchQueue(label: "eu.exelban.NetworkDetailsReader")
     private var _detailsInProgress: Bool = false
     private var detailsInProgress: Bool {
@@ -216,30 +298,29 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     public override func setup() {
         self.reachability.reachable = { [weak self] in
             guard let self else { return }
+            self.invalidatePrimaryInterface()
             if self.active {
                 self.getPublicIP()
-                self.getDetails()
-                self.getWiFiDetails()
+                self.lastDetailsReadTS = .distantPast
+                self.requestDetails()
             }
         }
         self.reachability.unreachable = { [weak self] in
             guard let self else { return }
+            self.invalidatePrimaryInterface()
             if self.active {
-                self.resetWiFiDetails()
-                self.usage.reset()
-                self.callback(self.usage)
+                self.resetPending = true
+                self.readSoon()
             }
         }
         
         NotificationCenter.default.addObserver(self, selector: #selector(refreshPublicIP), name: .refreshPublicIP, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(resetTotalNetworkUsage), name: .resetTotalNetworkUsage, object: nil)
         
+        // Interface details load with the first read; the public IP needs the network, so it waits.
         DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self else { return }
-            if self.active {
-                self.getPublicIP()
-                self.getDetails()
-            }
+            guard let self, self.active else { return }
+            self.getPublicIP()
         }
         
         if let usage = self.value {
@@ -282,6 +363,12 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     public override func read() {
         self.checkUsageReset()
         
+        if self.resetPending {
+            self.resetPending = false
+            self.resetWiFiDetails()
+            self.usage.reset()
+        }
+        
         let interfaceID = self.interfaceID
         if interfaceID != self.lastInterfaceID {
             self.lastInterfaceID = interfaceID
@@ -294,9 +381,9 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         
         let current: Bandwidth
         if self.reader == "interface" {
-            current = self.readInterfaceBandwidth()
+            current = self.readInterfaceBandwidth(interfaceID)
         } else {
-            self.readInterfaceStatus()
+            self.readInterfaceStatus(interfaceID)
             current = self.readProcessBandwidth()
         }
         
@@ -311,23 +398,33 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         self.usage.bandwidth.upload = max(self.usage.bandwidth.upload, 0) // prevent negative upload value
         self.usage.bandwidth.download = max(self.usage.bandwidth.download, 0) // prevent negative download value
         
-        // drop one-shot counter jumps (e.g. on reconnect) that exceed what the link can physically deliver
+        // After a pause, the counters moved by everything sent and received meanwhile. The totals
+        // count it, but the gap shows no speed.
         let interval = self.interval ?? 1
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = max(interval, now - (self.lastReadUptime ?? now))
+        self.lastReadUptime = now
+        let resumed = elapsed > interval * 3
+
+        // drop one-shot counter jumps (e.g. on reconnect) that exceed what the link can physically deliver
         let maxDelta: Int64 = {
             if let rate = self.usage.interface?.transmitRate, rate > 0 {
-                return Int64(rate * 1_000_000 / 8 * 1.5 * interval) // 50% headroom over negotiated link rate
+                return Int64(rate * 1_000_000 / 8 * 1.5 * elapsed) // 50% headroom over negotiated link rate
             }
-            return Int64(12_500_000_000 * interval) // 100 Gbps fallback when link rate is unknown
+            return Int64(12_500_000_000 * elapsed) // 100 Gbps fallback when link rate is unknown
         }()
         if self.usage.bandwidth.upload > maxDelta { self.usage.bandwidth.upload = 0 }
         if self.usage.bandwidth.download > maxDelta { self.usage.bandwidth.download = 0 }
-        
+
         self.usage.total.upload += self.usage.bandwidth.upload
         self.usage.total.download += self.usage.bandwidth.download
-        
+        if resumed {
+            self.usage.bandwidth = Bandwidth()
+        }
+
         self.usage.status = self.reachability.isReachable
         
-        if self.vpnConnection && self.VPNMode {
+        if self.VPNMode && self.vpnConnection {
             self.usage.bandwidth.upload /= 2
             self.usage.bandwidth.download /= 2
         }
@@ -338,50 +435,50 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         self.usage.bandwidth.download = current.download
     }
     
-    private func readInterfaceBandwidth() -> Bandwidth {
-        var interfaceAddresses: UnsafeMutablePointer<ifaddrs>? = nil
-        guard getifaddrs(&interfaceAddresses) == 0 else {
-            return Bandwidth()
-        }
-        
-        var pointer = interfaceAddresses
-        while pointer != nil {
-            defer { pointer = pointer?.pointee.ifa_next }
-            guard let pointer = pointer else { break }
-
-            if String(cString: pointer.pointee.ifa_name) != self.interfaceID {
-                continue
-            }
-            self.updateInterfaceInfo(pointer)
-        }
-        freeifaddrs(interfaceAddresses)
-        
-        return self.getBytesInfo() ?? Bandwidth()
+    private func readInterfaceBandwidth(_ interfaceID: String) -> Bandwidth {
+        self.readInterfaceStatus(interfaceID)
+        return self.getBytesInfo(interfaceID) ?? Bandwidth()
     }
     
-    private func readInterfaceStatus() {
+    private func readInterfaceStatus(_ interfaceID: String) {
         var interfaceAddresses: UnsafeMutablePointer<ifaddrs>? = nil
         guard getifaddrs(&interfaceAddresses) == 0 else { return }
+        defer { freeifaddrs(interfaceAddresses) }
         
-        var pointer = interfaceAddresses
-        while pointer != nil {
-            defer { pointer = pointer?.pointee.ifa_next }
-            guard let pointer = pointer else { break }
-            
-            if String(cString: pointer.pointee.ifa_name) != self.interfaceID {
-                continue
-            }
-            self.updateInterfaceInfo(pointer)
+        let now = ProcessInfo.processInfo.systemUptime
+        // The rate can only be stored once the details reader has set up this interface.
+        let refreshRate = self.variablesQueue.sync { () -> Bool in
+            guard self._usage.interface?.BSDName == interfaceID else { return false }
+            return self._transmitRateReadAt.map { now - $0 >= 10 } ?? true
         }
-        freeifaddrs(interfaceAddresses)
+        var rateRead = false
+
+        var pointer = interfaceAddresses
+        while let current = pointer {
+            defer { pointer = current.pointee.ifa_next }
+            guard strcmp(current.pointee.ifa_name, interfaceID) == 0 else { continue }
+            if self.updateInterfaceInfo(current, readRate: refreshRate && !rateRead) {
+                rateRead = true
+            }
+        }
+        if rateRead {
+            self.variablesQueue.sync { self._transmitRateReadAt = now }
+        }
     }
-    
-    private func updateInterfaceInfo(_ pointer: UnsafeMutablePointer<ifaddrs>) {
+
+    /// Updates the status and addresses from one ifaddrs entry. Returns whether it stored a new link rate.
+    @discardableResult
+    private func updateInterfaceInfo(_ pointer: UnsafeMutablePointer<ifaddrs>, readRate: Bool) -> Bool {
         let interfaceID = String(cString: pointer.pointee.ifa_name)
         let status = (pointer.pointee.ifa_flags & UInt32(IFF_UP)) != 0
         var transmitRate: Double? = nil
         
-        if let wifiInterface = CWWiFiClient.shared().interface(withName: interfaceID) {
+        // The link rate goes through CoreWLAN or configd, so it is read once per AF_LINK entry
+        // every 10 s; the status and addresses below come from the local ifaddrs list.
+        let isLink = pointer.pointee.ifa_addr?.pointee.sa_family == UInt8(AF_LINK)
+        if !readRate || !isLink {
+            transmitRate = nil
+        } else if let wifiInterface = self.wifiClient.interface(withName: interfaceID) {
             transmitRate = wifiInterface.transmitRate()
         } else if let address = pointer.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_LINK) {
             transmitRate = 0
@@ -398,15 +495,16 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             }
         }
         
-        self.variablesQueue.sync {
-            guard self._usage.interface?.BSDName == interfaceID else { return }
+        let stored = self.variablesQueue.sync { () -> Bool in
+            guard self._usage.interface?.BSDName == interfaceID else { return false }
             self._usage.interface?.status = status
-            if let transmitRate {
-                self._usage.interface?.transmitRate = transmitRate
-            }
+            guard let transmitRate else { return false }
+            self._usage.interface?.transmitRate = transmitRate
+            return true
         }
-        
+
         self.getLocalIP(pointer)
+        return stored
     }
     
     private func readEthernetTransmitRate(_ interfaceID: String) -> Double? {
@@ -468,6 +566,8 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     
     private func requestDetails() {
         guard self.interfaceID != "", !self.detailsInProgress else { return }
+        // A network event resets the timestamp; the periodic refresh runs only while details are seen.
+        if self.lastDetailsReadTS != .distantPast && !self.detailsWatched { return }
         if Date().timeIntervalSince(self.lastDetailsReadTS) < 15 { return }
         
         self.detailsInProgress = true
@@ -476,6 +576,13 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             self.getDetails()
             self.detailsInProgress = false
         }
+    }
+    
+    /// Re-reads interface details and usage on the reader's queues, after a settings change.
+    public func refreshDetails() {
+        self.lastDetailsReadTS = .distantPast
+        self.requestDetails()
+        self.readSoon()
     }
     
     public func getDetails() {
@@ -494,6 +601,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
                 self.variablesQueue.sync {
                     if self._usage.interface?.BSDName != interfaceID {
                         self._usage.interface = Network_interface(BSDName: interfaceID)
+                        self._transmitRateReadAt = nil
                     }
                     self._usage.interface?.displayName = displayName as String
                     self._usage.interface?.address = address as String
@@ -639,7 +747,8 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             guard changed else { return }
             self.resetWiFiDetails()
             self.getWiFiDetails()
-            self.callback(self.usage)
+            // Between reads the usage value holds raw byte counters, so publish through a read.
+            self.readSoon()
         }
     }
     
@@ -659,15 +768,18 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         
         let ipStr = String(cString: ip)
         guard !ipStr.isEmpty else { return }
-        if family == UInt8(AF_INET) {
-            self.usage.laddr.v4 = ipStr
-        } else {
-            self.usage.laddr.v6 = ipStr
+        // Changed in place, without copying the whole usage value out and back.
+        self.variablesQueue.sync {
+            if family == UInt8(AF_INET) {
+                self._usage.laddr.v4 = ipStr
+            } else {
+                self._usage.laddr.v6 = ipStr
+            }
         }
     }
     
     private func getPublicIP() {
-        guard self.publicIPState else { return }
+        guard self.publicIPState, !self.deferPublicIP() else { return }
         
         struct Addr_s: Decodable {
             let ipv4: String?
@@ -701,8 +813,8 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         }
     }
     
-    private func getBytesInfo() -> Bandwidth? {
-        let index = if_nametoindex(self.interfaceID)
+    private func getBytesInfo(_ interfaceID: String) -> Bandwidth? {
+        let index = if_nametoindex(interfaceID)
         guard index != 0 else { return nil }
         
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, Int32(index)]
@@ -744,6 +856,8 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     }
     
     @objc func refreshPublicIP() {
+        // While nothing shows the address, the refresh is only marked as due and the old address stays.
+        if self.publicIPState && self.deferPublicIP() { return }
         self.usage.raddr.v4 = nil
         self.usage.raddr.v6 = nil
         
@@ -948,20 +1062,11 @@ public class ProcessReader: Reader<[Network_Process]> {
     }
 }
 
-internal class ConnectivityReaderWrapper {
-    weak var reader: ConnectivityReader?
-    
-    init(_ reader: ConnectivityReader) {
-        self.reader = reader
-    }
-}
-
 // inspired by https://github.com/samiyr/SwiftyPing
 internal class ConnectivityReader: Reader<Network_Connectivity> {
-    private let variablesQueue = DispatchQueue(label: "eu.exelban.ConnectivityReaderQueue")
-    
     private let identifier = UInt16.random(in: 0..<UInt16.max)
-    private var fingerprint: UUID = UUID()
+    private let fingerprint: UUID = UUID()
+    private let timeout: TimeInterval = 5
     
     private var ICMPHost: String {
         Store.shared.string(key: "Network_ICMPHost", defaultValue: "1.1.1.1")
@@ -969,10 +1074,6 @@ internal class ConnectivityReader: Reader<Network_Connectivity> {
     private var HTTPHost: String {
         Store.shared.string(key: "Network_HTTPHost", defaultValue: "https://google.com")
     }
-    
-    private var lastHost: String = ""
-    private var addr: Data? = nil
-    private let timeout: TimeInterval = 5
     
     public enum ConnectivityMode: String {
         case icmp
@@ -983,51 +1084,19 @@ internal class ConnectivityReader: Reader<Network_Connectivity> {
         ConnectivityMode(rawValue: Store.shared.string(key: "Network_connectivityMode", defaultValue: "icmp")) ?? .icmp
     }
     
-    private var socket: CFSocket?
-    private var socketSource: CFRunLoopSource?
-    private var socketInfo: Unmanaged<ConnectivityReaderWrapper>?
-    
-    private var wrapper: Network_Connectivity = Network_Connectivity(status: false)
-    
-    private var _status: Bool? = nil
-    private var status: Bool? {
-        get { self.variablesQueue.sync { self._status } }
-        set { self.variablesQueue.sync { self._status = newValue } }
-    }
-    
-    private var _timeoutTimer: Timer?
-    private var timeoutTimer: Timer? {
-        get { self.variablesQueue.sync { self._timeoutTimer } }
-        set { self.variablesQueue.sync { self._timeoutTimer = newValue } }
-    }
-    
-    private var _isPinging: Bool = false
-    private var isPinging: Bool {
-        get { self.variablesQueue.sync { self._isPinging } }
-        set { self.variablesQueue.sync { self._isPinging = newValue } }
-    }
-    
-    private var _isPreparing: Bool = false
-    
-    private var _latency: Double? = nil
-    private var latency: Double? {
-        get { self.variablesQueue.sync { self._latency } }
-        set { self.variablesQueue.sync { self._latency = newValue } }
-    }
-    
-    private var _previousLatency: Double? = nil
-    private var previousLatency: Double? {
-        get { self.variablesQueue.sync { self._previousLatency } }
-        set { self.variablesQueue.sync { self._previousLatency = newValue } }
-    }
-    
-    private var _jitter: Double? = nil
-    private var jitter: Double? {
-        get { self.variablesQueue.sync { self._jitter } }
-        set { self.variablesQueue.sync { self._jitter = newValue } }
-    }
-    
-    var start: DispatchTime? = nil
+    // Everything below is confined to `pingQueue`. Replies arrive on the same queue, never on the main thread.
+    private let pingQueue = DispatchQueue(label: "eu.exelban.ConnectivityReader.ping", qos: .utility)
+    private var socketFD: Int32 = -1
+    private var readSource: DispatchSourceRead? = nil
+    private var lastHost: String = ""
+    private var addr: Data? = nil
+    private var lastResolve: TimeInterval = 0
+    private var sequence: UInt16 = 0
+    private var inFlight: [UInt16: UInt64] = [:]
+    private var httpInFlight: Bool = false
+    private var previousLatency: Double? = nil
+    private var jitter: Double? = nil
+    private var result: Network_Connectivity = Network_Connectivity(status: false)
     
     private struct ICMPHeader {
         public var type: UInt8
@@ -1052,186 +1121,176 @@ internal class ConnectivityReader: Reader<Network_Connectivity> {
     }
     
     override func setup() {
+        // The socket and address are prepared on the first read, so an unused checker costs nothing.
         self.setInterval(Store.shared.int(key: "Network_updateICMPInterval", defaultValue: 1))
-        self.prepare()
     }
     
     deinit {
-        self.closeConn()
-    }
-    
-    private func prepare() {
-        let shouldPrepare: Bool = self.variablesQueue.sync {
-            if self._isPreparing { return false }
-            self._isPreparing = true
-            return true
-        }
-        guard shouldPrepare else { return }
-        
-        DispatchQueue.global(qos: .background).async {
-            self.addr = self.resolve()
-            self.closeConn()
-            self.openConn()
-            self.variablesQueue.sync { self._isPreparing = false }
-            self.read()
+        if let source = self.readSource {
+            source.cancel()
+        } else if self.socketFD >= 0 {
+            close(self.socketFD)
         }
     }
     
     override func read() {
-        if self.connectivityMode == .http {
-            self.httpCheck()
-        } else {
-            guard !self.ICMPHost.isEmpty else {
-                if self.socket != nil {
-                    self.closeConn()
-                }
-                return
+        let mode = self.connectivityMode
+        let icmpHost = self.ICMPHost
+        let httpHost = self.HTTPHost
+        self.pingQueue.async {
+            if mode == .http {
+                self.closeConnection()
+                self.httpCheck(httpHost)
+            } else if icmpHost.isEmpty {
+                self.closeConnection()
+            } else {
+                self.icmpCheck(icmpHost)
             }
-            
-            self.icmpCheck()
-        }
-        
-        if let v = self.status {
-            self.wrapper.status = v
-            if let l = self.latency {
-                self.wrapper.latency = l
-            }
-            if let j = self.jitter {
-                self.wrapper.jitter = j
-            }
-            self.callback(self.wrapper)
         }
     }
     
-    private func httpCheck() {
-        guard !self.isPinging else { return }
-        self.isPinging = true
+    override func pause() {
+        super.pause()
+        self.pingQueue.async { self.closeConnection() }
+    }
+    
+    override func stop() {
+        super.stop()
+        self.pingQueue.async { self.closeConnection() }
+    }
+    
+    private func report(status: Bool, latency: Double? = nil) {
+        if let latency {
+            if let previous = self.previousLatency {
+                let d = abs(latency - previous)
+                self.jitter = self.jitter.map { $0 + (d - $0) / 16.0 } ?? d
+            }
+            self.previousLatency = latency
+            self.result.latency = latency
+        }
+        if let jitter = self.jitter {
+            self.result.jitter = jitter
+        }
+        self.result.status = status
+        self.callback(self.result)
+    }
+    
+    private func httpCheck(_ host: String) {
+        guard !self.httpInFlight else { return }
         
-        let urlString = self.HTTPHost.hasPrefix("http://") || self.HTTPHost.hasPrefix("https://") ? self.HTTPHost : "https://\(self.HTTPHost)"
+        let urlString = host.hasPrefix("http://") || host.hasPrefix("https://") ? host : "https://\(host)"
         guard let url = URL(string: urlString) else {
-            self.status = false
-            self.isPinging = false
+            self.report(status: false)
             return
         }
+        self.httpInFlight = true
         
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: self.timeout)
         request.httpMethod = "HEAD"
         
-        let startTime = DispatchTime.now()
+        let startTime = DispatchTime.now().uptimeNanoseconds
         let task = URLSession.shared.dataTask(with: request) { _, response, error in
-            let endTime = DispatchTime.now()
-            let elapsed = Double(endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
-            
-            self.latency = elapsed
-            if let prev = self.previousLatency {
-                let d = abs(elapsed - prev)
-                if self.jitter == nil {
-                    self.jitter = d
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000
+            self.pingQueue.async {
+                self.httpInFlight = false
+                if let http = response as? HTTPURLResponse, (200...399).contains(http.statusCode), error == nil {
+                    self.report(status: true, latency: elapsed)
                 } else {
-                    self.jitter! += (d - self.jitter!) / 16.0
+                    self.report(status: false)
                 }
             }
-            self.previousLatency = elapsed
-            
-            if let http = response as? HTTPURLResponse {
-                self.status = (200...399).contains(http.statusCode) && error == nil
-            } else {
-                self.status = false
-            }
-            self.isPinging = false
         }
         task.resume()
     }
     
-    private func icmpCheck() {
-        if self.socket == nil {
-            self.prepare()
+    private func icmpCheck(_ host: String) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let timeout = UInt64(self.timeout * 1_000_000_000)
+        
+        // Pings without a reply inside the timeout count as a lost connection.
+        let expired = self.inFlight.filter { now - $0.value >= timeout }
+        if !expired.isEmpty {
+            expired.keys.forEach { self.inFlight[$0] = nil }
+            self.report(status: false)
         }
         
-        if self.lastHost != self.ICMPHost {
-            self.addr = self.resolve()
+        if host != self.lastHost || (self.addr == nil && ProcessInfo.processInfo.systemUptime - self.lastResolve >= 5) {
+            self.lastHost = host
+            self.lastResolve = ProcessInfo.processInfo.systemUptime
+            self.addr = self.resolve(host)
         }
-        
-        guard !self.isPinging && self.active, let socket = self.socket, let addr = self.addr, let data = self.request() else { return }
-        self.isPinging = true
-        
-        let timer = Timer(timeInterval: self.timeout, target: self, selector: #selector(self.timeoutCallback), userInfo: nil, repeats: false)
-        RunLoop.main.add(timer, forMode: .common)
-        self.timeoutTimer = timer
-        self.start = DispatchTime.now()
-        
-        let error = CFSocketSendData(socket, addr as CFData, data as CFData, self.timeout)
-        if error != .success {
-            self.socketCallback(data: nil, error: error)
+        guard let addr = self.addr else {
+            self.report(status: false)
+            return
         }
-    }
-    
-    @objc private func timeoutCallback() {
-        self.status = false
-        self.isPinging = false
-    }
-    
-    private func socketCallback(data: Data? = nil, error: CFSocketError? = nil) {
-        guard let data = data, validateResponse(data) else { return }
-        let end = DispatchTime.now()
+        if self.socketFD < 0 {
+            self.openConnection()
+        }
+        guard self.socketFD >= 0, self.inFlight.count < 8 else { return }
         
-        self.latency = Double(end.uptimeNanoseconds - (self.start?.uptimeNanoseconds ?? 0)) / 1_000_000
+        self.sequence &+= 1
+        let sequence = self.sequence
+        guard let data = self.request(sequence: sequence) else { return }
+        self.inFlight[sequence] = DispatchTime.now().uptimeNanoseconds
         
-        if let prev = self.previousLatency {
-            let d = abs((self.latency ?? 0) - prev)
-            if self.jitter == nil {
-                self.jitter = d
-            } else {
-                self.jitter! += (d - self.jitter!) / 16.0
+        let sent = data.withUnsafeBytes { packet in
+            addr.withUnsafeBytes { address in
+                sendto(self.socketFD, packet.baseAddress, packet.count, 0,
+                       address.baseAddress?.assumingMemoryBound(to: sockaddr.self), socklen_t(address.count))
             }
         }
-        self.previousLatency = self.latency
-        
-        self.status = error == nil
-        self.isPinging = false
-        self.timeoutTimer?.invalidate()
-        self.timeoutTimer = nil
+        if sent < 0 {
+            self.inFlight[sequence] = nil
+            self.report(status: false)
+        }
+    }
+    
+    private func receive() {
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { recv(self.socketFD, $0.baseAddress, $0.count, 0) }
+            guard count > 0 else { break }
+            let end = DispatchTime.now().uptimeNanoseconds
+            guard let sequence = self.validateResponse(Data(buffer[0..<count])),
+                  let start = self.inFlight.removeValue(forKey: sequence) else { continue }
+            self.report(status: true, latency: Double(end - start) / 1_000_000)
+        }
     }
     
     // MARK: - helpers
     
-    private func validateResponse(_ data: Data) -> Bool {
+    /// Returns the sequence number of a valid echo reply to one of our pings.
+    private func validateResponse(_ data: Data) -> UInt16? {
         guard data.count >= MemoryLayout<ICMPHeader>.size + MemoryLayout<IPHeader>.size,
-              let headerOffset = icmpHeaderOffset(of: data) else { return false }
+              let headerOffset = icmpHeaderOffset(of: data) else { return nil }
         
         let payloadSize = data.count - headerOffset - MemoryLayout<ICMPHeader>.size
-        let icmpHeader = data.withUnsafeBytes({ $0.load(fromByteOffset: headerOffset, as: ICMPHeader.self) })
+        let icmpHeader = data.withUnsafeBytes({ $0.loadUnaligned(fromByteOffset: headerOffset, as: ICMPHeader.self) })
         let payload = data.subdata(in: (data.count - payloadSize)..<data.count)
         let uuid = UUID(uuid: icmpHeader.payload)
         
-        guard uuid == self.fingerprint else { return false }
-        guard icmpHeader.checksum == computeChecksum(header: icmpHeader, additionalPayload: [UInt8](payload)) else { return false }
-        guard icmpHeader.type == 0 else { return false }
-        guard icmpHeader.code == 0 else { return false }
+        guard uuid == self.fingerprint else { return nil }
+        guard icmpHeader.checksum == computeChecksum(header: icmpHeader, additionalPayload: [UInt8](payload)) else { return nil }
+        guard icmpHeader.type == 0 else { return nil }
+        guard icmpHeader.code == 0 else { return nil }
         
-        return true
+        return CFSwapInt16BigToHost(icmpHeader.sequenceNumber)
     }
     
-    private func request() -> Data? {
+    private func request(sequence: UInt16) -> Data? {
         var header = ICMPHeader(
             type: 8,
             code: 0,
             checksum: 0,
             identifier: CFSwapInt16HostToBig(self.identifier),
-            sequenceNumber: CFSwapInt16HostToBig(0),
+            sequenceNumber: CFSwapInt16HostToBig(sequence),
             payload: self.fingerprint.uuid
         )
         
-        let delta = MemoryLayout<uuid_t>.size - MemoryLayout<uuid_t>.size
-        var additional = [UInt8]()
-        if delta > 0 {
-            additional = (0..<delta).map { _ in UInt8.random(in: UInt8.min...UInt8.max) }
-        }
-        
-        guard let checksum = computeChecksum(header: header, additionalPayload: additional) else { return nil }
+        guard let checksum = computeChecksum(header: header, additionalPayload: []) else { return nil }
         header.checksum = checksum
         
-        return Data(bytes: &header, count: MemoryLayout<ICMPHeader>.size) + Data(additional)
+        return Data(bytes: &header, count: MemoryLayout<ICMPHeader>.size)
     }
     
     private func computeChecksum(header: ICMPHeader, additionalPayload: [UInt8]) -> UInt16? {
@@ -1261,7 +1320,7 @@ internal class ConnectivityReader: Reader<Network_Connectivity> {
     
     private func icmpHeaderOffset(of packet: Data) -> Int? {
         if packet.count >= MemoryLayout<IPHeader>.size + MemoryLayout<ICMPHeader>.size {
-            let ipHeader = packet.withUnsafeBytes({ $0.load(as: IPHeader.self) })
+            let ipHeader = packet.withUnsafeBytes({ $0.loadUnaligned(as: IPHeader.self) })
             if ipHeader.versionAndHeaderLength & 0xF0 == 0x40 && ipHeader.protocol == IPPROTO_ICMP {
                 let headerLength = Int(ipHeader.versionAndHeaderLength) & 0x0F * MemoryLayout<UInt32>.size
                 if packet.count >= headerLength + MemoryLayout<ICMPHeader>.size {
@@ -1272,51 +1331,31 @@ internal class ConnectivityReader: Reader<Network_Connectivity> {
         return nil
     }
     
-    private func openConn() {
-        let info = ConnectivityReaderWrapper(self)
-        let unmanagedSocketInfo = Unmanaged.passRetained(info)
-        self.socketInfo = unmanagedSocketInfo
-        var context = CFSocketContext(version: 0, info: unmanagedSocketInfo.toOpaque(), retain: nil, release: nil, copyDescription: nil)
-        guard let socket = CFSocketCreate(kCFAllocatorDefault, AF_INET, SOCK_DGRAM, IPPROTO_ICMP, CFSocketCallBackType.dataCallBack.rawValue, { _, callBackType, _, data, info in
-            guard let info = info, let data = data else { return }
-            if (callBackType as CFSocketCallBackType) == CFSocketCallBackType.dataCallBack {
-                let cfdata = Unmanaged<CFData>.fromOpaque(data).takeUnretainedValue()
-                let wrapper = Unmanaged<ConnectivityReaderWrapper>.fromOpaque(info).takeUnretainedValue()
-                wrapper.reader?.socketCallback(data: cfdata as Data)
-            }
-        }, &context) else {
-            unmanagedSocketInfo.release()
-            self.socketInfo = nil
-            return
-        }
-        self.socket = socket
-        let handle = CFSocketGetNative(socket)
+    private func openConnection() {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
+        guard fd >= 0 else { return }
         var value: Int32 = 1
-        let err = setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, &value, socklen_t(MemoryLayout.size(ofValue: value)))
-        guard err == 0 else { return }
-        self.socketSource = CFSocketCreateRunLoopSource(nil, socket, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), self.socketSource, .commonModes)
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &value, socklen_t(MemoryLayout.size(ofValue: value)))
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: self.pingQueue)
+        source.setEventHandler { [weak self] in self?.receive() }
+        source.setCancelHandler { close(fd) }
+        source.activate()
+        self.socketFD = fd
+        self.readSource = source
     }
     
-    private func closeConn() {
-        if let source = self.socketSource {
-            CFRunLoopSourceInvalidate(source)
-            self.socketSource = nil
-        }
-        if let socket = self.socket {
-            CFSocketInvalidate(socket)
-            self.socket = nil
-        }
-        self.socketInfo?.release()
-        self.socketInfo = nil
-        self.timeoutTimer?.invalidate()
-        self.timeoutTimer = nil
+    private func closeConnection() {
+        self.readSource?.cancel()
+        self.readSource = nil
+        self.socketFD = -1
+        self.inFlight.removeAll()
     }
     
-    private func resolve() -> Data? {
-        self.lastHost = self.ICMPHost
+    private func resolve(_ host: String) -> Data? {
         var streamError = CFStreamError()
-        let cfhost = CFHostCreateWithName(nil, self.ICMPHost as CFString).takeRetainedValue()
+        let cfhost = CFHostCreateWithName(nil, host as CFString).takeRetainedValue()
         let status = CFHostStartInfoResolution(cfhost, .addresses, &streamError)
         guard status else { return nil }
         var success: DarwinBoolean = false

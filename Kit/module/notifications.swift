@@ -32,7 +32,11 @@ open class NotificationsWrapper: NSStackView {
     required public init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
+
+    /// Whether any notification is turned on, so the module keeps reading while nobody can see the
+    /// screen. Modules answer from their settings; the default keeps the readers running.
+    open var watchesAnything: Bool { true }
+
     public func willTerminate() {
         for id in self.ids {
             removeNotification(id.key)

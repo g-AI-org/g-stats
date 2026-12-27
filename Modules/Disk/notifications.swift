@@ -44,6 +44,10 @@ class Notifications: NotificationsWrapper {
         fatalError("init(coder:) has not been implemented")
     }
     
+    /// Whether a utilization notification needs readings while the popup is closed.
+    internal var watchesUtilization: Bool { self.utilizationState }
+    override var watchesAnything: Bool { self.utilizationState }
+    
     internal func utilizationCallback(_ value: Double) {
         let title = localizedString("Disk utilization threshold")
         
@@ -56,6 +60,7 @@ class Notifications: NotificationsWrapper {
     @objc private func toggleUtilization(_ sender: NSControl) {
         self.utilizationState = controlState(sender)
         Store.shared.set(key: "\(self.module)_notifications_utilization_state", value: self.utilizationState)
+        refreshReaderDemand(self.module)
     }
     @objc private func changeUtilization(_ newValue: Int) {
         self.utilization = newValue

@@ -129,6 +129,7 @@ extension AppDelegate {
             completion(NSBackgroundActivityScheduler.Result.finished)
         }
         
+#if !SYSTEM_MANAGER_HOST
         if let updateInterval = AppUpdateInterval(rawValue: Store.shared.string(key: "update-interval", defaultValue: AppUpdateInterval.silent.rawValue)) {
             self.updateActivity.invalidate()
             self.updateActivity.repeats = true
@@ -153,6 +154,7 @@ extension AppDelegate {
                 completion(NSBackgroundActivityScheduler.Result.finished)
             }
         }
+#endif
     }
     
     internal func setup(completion: @escaping () -> Void) {
@@ -173,6 +175,11 @@ extension AppDelegate {
     }
     
     internal func checkForNewVersion(silent: Bool = false) {
+#if SYSTEM_MANAGER_HOST
+        // The inherited updater targets the separate Stats project. System Manager
+        // has no published update channel, so it must not install a Stats release.
+        return
+#else
         updater.check { result, error in
             if error != nil {
                 debug("error updater.check(): \(error!.localizedDescription)")
@@ -229,6 +236,7 @@ extension AppDelegate {
                 }
             }
         }
+#endif
     }
     
     public func checkIfShouldShowSupportWindow() {
@@ -368,9 +376,12 @@ extension AppDelegate {
         if event.modifierFlags.contains(.option) { keyCodes.append(58) }
         keyCodes.append(event.keyCode)
         
-        guard !keyCodes.isEmpty,
-              let module = modules.first(where: { $0.enabled && $0.popupKeyboardShortcut == keyCodes }),
-              let widget = module.menuBar.widgets.filter({ $0.isActive }).first,
+        guard let module = modules.first(where: { $0.enabled && $0.popupKeyboardShortcut == keyCodes }) else { return }
+        if Module.computeModeActive && (module.name == "CPU" || module.name == "GPU") {
+            ComputeBar.shared.openPopup(page: module.name)
+            return
+        }
+        guard let widget = module.menuBar.activeWidgets.first,
               let window = widget.item.window else { return }
         
         NotificationCenter.default.post(name: .togglePopup, object: nil, userInfo: [

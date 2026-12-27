@@ -244,6 +244,9 @@ extension SColor: CaseIterable {
     public static var secondGreen: SColor { SColor(key: "secondGreen", value: "Second green", additional: NSColor.systemGreen) }
     public static var blue: SColor { SColor(key: "blue", value: "Blue", additional: NSColor.blue) }
     public static var secondBlue: SColor { SColor(key: "secondBlue", value: "Second blue", additional: NSColor.systemBlue) }
+    public static var m5ProBlue: SColor {
+        SColor(key: "m5ProBlue", value: "M5 Pro blue", additional: NSColor(srgbRed: 38 / 255, green: 122 / 255, blue: 221 / 255, alpha: 1))
+    }
     public static var yellow: SColor { SColor(key: "yellow", value: "Yellow", additional: NSColor.yellow) }
     public static var secondYellow: SColor { SColor(key: "secondYellow", value: "Second yellow", additional: NSColor.systemYellow) }
     public static var orange: SColor { SColor(key: "orange", value: "Orange", additional: NSColor.orange) }
@@ -264,7 +267,7 @@ extension SColor: CaseIterable {
                 .clear, .white, .black, .gray, .secondGray, .darkGray, .lightGray,
                 .red, .secondRed, .green, .secondGreen, .blue, .secondBlue, .yellow, .secondYellow,
                 .orange, .secondOrange, .purple, .secondPurple, .brown, .secondBrown,
-                .cyan, .magenta, .pink, .teal, .indigo
+                .cyan, .magenta, .pink, .teal, .indigo, .m5ProBlue
         ]
     }
     
@@ -312,6 +315,12 @@ public extension Notification.Name {
     static let widgetRearrange = Notification.Name("widgetRearrange")
     static let moduleRearrange = Notification.Name("moduleRearrange")
     static let pause = Notification.Name("pause")
+    static let computeModeChanged = Notification.Name("computeModeChanged")
+    static let computeColorsChanged = Notification.Name("computeColorsChanged")
+    static let computeHistoryChanged = Notification.Name("computeHistoryChanged")
+    static let computeVisibilityChanged = Notification.Name("computeVisibilityChanged")
+    static let computePopupPage = Notification.Name("computePopupPage")
+    static let computePopupClosed = Notification.Name("computePopupClosed")
     static let toggleFanControl = Notification.Name("toggleFanControl")
     static let combinedModulesPopup = Notification.Name("combinedModulesPopup")
     static let remoteLoginSuccess = Notification.Name("remoteLoginSuccess")
@@ -395,6 +404,35 @@ public var LineChartHistory: [KeyValue_p] = [
     KeyValue_t(key: "300", value: "5 minutes"),
     KeyValue_t(key: "600", value: "10 minutes")
 ]
+
+public enum ComputeMetric: String, CaseIterable, KeyValue_p {
+    case power, usage
+
+    public var key: String { self.rawValue }
+    public var value: String { self == .power ? "Power" : "Usage" }
+
+    public static var cpuHistory: Self {
+        get { Self(rawValue: Store.shared.string(key: "CPU_popup_historyMetric", defaultValue: Self.usage.key)) ?? .usage }
+        set { Store.shared.set(key: "CPU_popup_historyMetric", value: newValue.key) }
+    }
+}
+
+public enum ComputeHistory {
+    public static let range = 1...600
+
+    public static var seconds: Int {
+        get {
+            let previous = Store.shared.int(key: "CPU_lineChartHistory", defaultValue: 10)
+            let value = Store.shared.int(key: "Compute_historySeconds", defaultValue: previous)
+            return min(range.upperBound, max(range.lowerBound, value))
+        }
+        set {
+            guard range.contains(newValue), newValue != seconds else { return }
+            Store.shared.set(key: "Compute_historySeconds", value: newValue)
+            NotificationCenter.default.post(name: .computeHistoryChanged, object: nil)
+        }
+    }
+}
 
 public struct SizeUnit: KeyValue_p, Equatable {
     public let key: String

@@ -31,6 +31,8 @@ public class SpeedWidget: WidgetWrapper {
     
     private var _inputValue: Int64 = 0
     private var _outputValue: Int64 = 0
+    /// The last drawn text and idle states, guarded by `queue`.
+    private var shownValues: String = ""
     private var inputValue: Int64 {
         get { self.queue.sync { self._inputValue } }
         set { self.queue.sync { self._inputValue = newValue } }
@@ -141,18 +143,20 @@ public class SpeedWidget: WidgetWrapper {
     
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        
-        var width: CGFloat = 0
-        switch self.modeState {
-        case "oneRow":
-            width = self.drawOneRow()
-        case "twoRows":
-            width = self.drawTwoRows()
-        default:
-            width = 0
+
+        self.drawingCache.draw(self) {
+            var width: CGFloat = 0
+            switch self.modeState {
+            case "oneRow":
+                width = self.drawOneRow()
+            case "twoRows":
+                width = self.drawTwoRows()
+            default:
+                width = 0
+            }
+
+            self.setWidth(width)
         }
-        
-        self.setWidth(width)
     }
     
     // MARK: - one row
@@ -671,22 +675,21 @@ public class SpeedWidget: WidgetWrapper {
     public func setValue(input: Int64, output: Int64) {
         let input = abs(input)
         let output = abs(output)
+        // Redraw only when the text or the idle/active colors would change, not for every byte.
+        let base = self.base, unit = self.speedUnit, omitUnits = !self.unitsState
+        let shown = "\(Units(bytes: input).getReadableSpeed(base: base, unit: unit, omitUnits: omitUnits))|\(input < 1024)|"
+            + "\(Units(bytes: output).getReadableSpeed(base: base, unit: unit, omitUnits: omitUnits))|\(output < 1024)"
         let updated = self.queue.sync { () -> Bool in
-            var updated = false
-            if self._inputValue != input {
-                self._inputValue = input
-                updated = true
-            }
-            if self._outputValue != output {
-                self._outputValue = output
-                updated = true
-            }
-            return updated
+            self._inputValue = input
+            self._outputValue = output
+            guard shown != self.shownValues else { return false }
+            self.shownValues = shown
+            return true
         }
         
         if updated {
             DispatchQueue.main.async(execute: {
-                self.needsDisplay = true
+                self.contentDidChange()
             })
         }
     }

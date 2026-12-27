@@ -52,7 +52,10 @@ class Notifications: NotificationsWrapper {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
+
+    /// Power-change events check the low and high levels, so the notifications need no polling.
+    override var watchesAnything: Bool { false }
+
     internal func usageCallback(_ value: Battery_Usage) {
         if value.isCharging || !value.isBatteryPowered {
             self.hideNotification(self.lowID)

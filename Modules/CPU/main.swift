@@ -67,6 +67,25 @@ public class CPU: Module {
     private var frequencyReader: FrequencyReader? = nil
     private var limitReader: LimitReader? = nil
     private var averageLoadReader: AverageLoadReader? = nil
+
+    public var needsPowerHistory: Bool { self.popupView.needsPowerHistory }
+
+    public func computeColorSettings() -> PreferencesSection { self.settingsView.computeColorSettings() }
+
+    public func recordPowerHistory(_ sample: ComputePowerSample?, at time: TimeInterval,
+                                   utilization: [ComputePowerBand: Double]) {
+        self.popupView.recordPowerHistory(sample, at: time, utilization: utilization)
+    }
+
+    public var computeUtilization: [ComputePowerBand: Double] {
+        guard let reader = self.loadReader, reader.active, let load = reader.value, !load.usagePerCore.isEmpty else { return [:] }
+        let utilization: [ComputePowerBand: Double?] = [
+            .efficiency: load.usageECores,
+            .performance: load.usagePCores,
+            .superCores: load.usageSCores
+        ]
+        return utilization.compactMapValues { $0 }
+    }
     
     private var usagePerCoreState: Bool {
         Store.shared.bool(key: "\(self.config.name)_usagePerCore", defaultValue: false)
@@ -151,6 +170,9 @@ public class CPU: Module {
             self?.popupView.averageCallback(value)
             self?.previewView.averageCallback(value)
         }
+        self.averageLoadReader?.demand = {
+            SystemStats.shared.wantsMetrics(module: ModuleType.CPU.stringValue)
+        }
         self.temperatureReader = TemperatureReader(.CPU, popup: true) { [weak self] value in
             self?.popupView.temperatureCallback(value)
         }
@@ -203,7 +225,7 @@ public class CPU: Module {
         self.previewView.loadCallback(value)
         self.summaryCallback(value.totalUsage)
         
-        self.menuBar.widgets.filter{ $0.isActive }.forEach { [self] (w: SWidget) in
+        self.menuBar.activeWidgets.forEach { [self] (w: SWidget) in
             switch w.item {
             case let widget as Mini: widget.setValue(value.totalUsage)
             case let widget as LineChart: widget.setValue(value.totalUsage)

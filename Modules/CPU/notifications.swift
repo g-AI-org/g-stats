@@ -134,7 +134,12 @@ class Notifications: NotificationsWrapper {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
+
+    override var watchesAnything: Bool {
+        self.totalLoadState || self.systemLoadState || self.userLoadState
+            || self.eCoresLoadState || self.sCoresLoadState || self.pCoresLoadState
+    }
+
     internal func loadCallback(_ value: CPU_Load) {
         let title = localizedString("CPU usage threshold")
         

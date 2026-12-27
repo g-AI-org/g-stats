@@ -20,6 +20,7 @@ internal class Settings: NSStackView, Settings_v {
     private var unknownSensorsState: Bool = false
     private var fanValueState: FanValue = .percentage
     private var widgets: [widget_t] = []
+    private var isLoaded: Bool = false
     
     public var callback: (() -> Void) = {}
     public var HIDcallback: (() -> Void) = {}
@@ -100,6 +101,7 @@ internal class Settings: NSStackView, Settings_v {
     
     public func load(widgets: [widget_t]) {
         self.widgets = widgets
+        self.isLoaded = true
         var sensors = self.list
         guard !sensors.isEmpty else {
             return
@@ -159,7 +161,10 @@ internal class Settings: NSStackView, Settings_v {
     public func setList(_ list: [Sensor_p]?) {
         guard let list else { return }
         self.list = self.unknownSensorsState ? list : list.filter({ $0.group != .unknown })
-        self.load(widgets: self.widgets)
+        // the rows are built when the settings page is first shown
+        if self.isLoaded {
+            self.load(widgets: self.widgets)
+        }
     }
     
     @objc private func toggleSensor(_ sender: NSControl) {

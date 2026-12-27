@@ -96,7 +96,9 @@ public class Sensors_List: Codable, RemoteType {
     public init() {}
     
     public func encode(to encoder: Encoder) throws {
-        let wrappers = sensors.map { Sensor_w($0) }
+        // The saved value only seeds the first draw after launch, so hidden sensors are left out.
+        let unknown = Store.shared.bool(key: "Sensors_unknown", defaultValue: false)
+        let wrappers = sensors.filter({ unknown || $0.group != .unknown }).map { Sensor_w($0) }
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(wrappers, forKey: .sensors)
     }
@@ -284,6 +286,36 @@ public struct Sensor: Sensor_p, Codable {
             isComputed: self.isComputed,
             average: self.average
         )
+    }
+}
+
+extension Sensor {
+    // `platforms` only filters the built-in list at launch, so it is not saved with every reading.
+    private enum CodingKeys: String, CodingKey {
+        case key, name, value, group, type, isComputed, average
+    }
+    
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.key = try container.decode(String.self, forKey: .key)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.value = try container.decode(Double.self, forKey: .value)
+        self.group = try container.decode(SensorGroup.self, forKey: .group)
+        self.type = try container.decode(SensorType.self, forKey: .type)
+        self.platforms = []
+        self.isComputed = try container.decodeIfPresent(Bool.self, forKey: .isComputed) ?? false
+        self.average = try container.decodeIfPresent(Bool.self, forKey: .average) ?? false
+    }
+    
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.key, forKey: .key)
+        try container.encode(self.name, forKey: .name)
+        try container.encode(self.value, forKey: .value)
+        try container.encode(self.group, forKey: .group)
+        try container.encode(self.type, forKey: .type)
+        try container.encode(self.isComputed, forKey: .isComputed)
+        try container.encode(self.average, forKey: .average)
     }
 }
 

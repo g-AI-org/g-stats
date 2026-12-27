@@ -262,6 +262,18 @@ public class Disk: Module {
                 self?.SMARTCallback(value)
             }
         }
+        // While the popup is closed, capacity is read for a widget that shows it, the combined summary,
+        // Stats Remote, desktop widgets or a utilization notification; activity for a speed or chart
+        // widget, Stats Remote, or background activity history.
+        self.capacityReader?.demand = { [weak self] in
+            guard let self else { return false }
+            return self.hasBackgroundConsumers(widgets: { !Disk.showsActivity($0) }) || self.notificationsView.watchesUtilization
+        }
+        self.activityReader?.demand = { [weak self] in
+            guard let self else { return false }
+            return self.hasBackgroundConsumers(widgets: Disk.showsActivity, summary: false, desktopWidgets: false)
+                || self.popupView.activityHistory.needsDataWhileHidden
+        }
         
         self.selectedDisk = Store.shared.string(key: "\(ModuleType.disk.stringValue)_disk", defaultValue: self.selectedDisk)
         
@@ -288,6 +300,10 @@ public class Disk: Module {
         }
         
         self.setReaders([self.capacityReader, self.activityReader, self.processReader, self.smartReader])
+    }
+    
+    private static func showsActivity(_ widget: SWidget) -> Bool {
+        widget.item is SpeedWidget || widget.item is NetworkChart
     }
     
     private func capacityCallback(_ value: Disks) {
@@ -365,10 +381,12 @@ public class Disk: Module {
     private func activityCallback(_ value: Disks) {
         guard self.enabled else { return }
         
-        DispatchQueue.main.async(execute: {
-            self.popupView.activityCallback(value)
-            self.previewView.activityCallback(value)
-        })
+        self.popupView.activityCallback(value)
+        if self.isSettingsVisible {
+            DispatchQueue.main.async(execute: {
+                self.previewView.activityCallback(value)
+            })
+        }
         
         guard let d = value.first(where: { $0.mediaName == self.selectedDisk }) ?? value.first(where: { $0.root }) else {
             return

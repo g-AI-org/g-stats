@@ -57,6 +57,19 @@ Power, current, and voltage readings depend on hardware support and may show zer
 Time estimates show Calculating or Unknown when not available.
 """
 
+/// How the battery reading updates while its popup is closed.
+internal enum BatteryClosedUpdates {
+    /// Update when macOS reports a power change: level, power source, or time estimate.
+    static let events = "events"
+    /// Read on the update interval, as when the popup is open.
+    static let interval = "interval"
+
+    static let options: [KeyValue_t] = [
+        KeyValue_t(key: events, value: "On power changes"),
+        KeyValue_t(key: interval, value: "Every update interval")
+    ]
+}
+
 internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     public var callback: (() -> Void) = {}
     public var callbackWhenUpdateNumberOfProcesses: (() -> Void) = {}
@@ -66,7 +79,8 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     private var numberOfProcesses: Int = 8
     private var timeFormat: String = "short"
     private var textValue: String = "$battery.power"
-    
+    private var closedUpdates: String = BatteryClosedUpdates.events
+
     private let textWidgetHelpPanel: HelpHUD = HelpHUD(textWidgetHelp)
     
     public init(_ module: ModuleType) {
@@ -74,7 +88,8 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         self.numberOfProcesses = Store.shared.int(key: "\(self.title)_processes", defaultValue: self.numberOfProcesses)
         self.timeFormat = Store.shared.string(key: "\(self.title)_timeFormat", defaultValue: self.timeFormat)
         self.textValue = Store.shared.string(key: "\(self.title)_textWidgetValue", defaultValue: self.textValue)
-        
+        self.closedUpdates = Store.shared.string(key: "\(self.title)_closedUpdates", defaultValue: self.closedUpdates)
+
         super.init(frame: NSRect.zero)
         self.orientation = .vertical
         self.spacing = Constants.Settings.margin
@@ -88,6 +103,15 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         self.subviews.forEach{ $0.removeFromSuperview() }
         
         self.addArrangedSubview(PreferencesSection([
+            PreferencesRow(
+                localizedString("Update while closed"),
+                localizedString("While the popup is closed, update the widgets only when macOS reports a power change. Text widgets that show power, current, voltage or temperature keep updating on the interval."),
+                component: selectView(
+                    action: #selector(self.changeClosedUpdates),
+                    items: BatteryClosedUpdates.options,
+                    selected: self.closedUpdates
+                )
+            ),
             PreferencesRow(localizedString("Number of top processes"), component: selectView(
                 action: #selector(self.changeNumberOfProcesses),
                 items: NumbersOfProcesses.map{ KeyValue_t(key: "\($0)", value: "\($0)") },
@@ -139,6 +163,12 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
             self.callbackWhenUpdateNumberOfProcesses()
         }
     }
+    @objc private func changeClosedUpdates(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        self.closedUpdates = key
+        Store.shared.set(key: "\(self.title)_closedUpdates", value: key)
+        refreshReaderDemand(self.title)
+    }
     @objc private func toggleTimeFormat(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
         self.timeFormat = key
@@ -152,6 +182,7 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
                 self.textValue = field.stringValue
                 Store.shared.set(key: "\(self.title)_textWidgetValue", value: self.textValue)
                 self.callback()
+                refreshReaderDemand(self.title)
             }
         }
     }

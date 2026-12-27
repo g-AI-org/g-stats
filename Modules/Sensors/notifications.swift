@@ -22,6 +22,23 @@ class Notifications: NotificationsWrapper {
     ]
     private let temperatureList: [String] = ["30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90", "96", "100", "105", "110"]
     
+    /// Thresholds by sensor key, so each read checks only the sensors that have one.
+    private let thresholdsLock = NSLock()
+    private var thresholds: [String: Double] = [:]
+    
+    /// The sensors that have a notification threshold.
+    internal var watchedKeys: Set<String> {
+        self.thresholdsLock.lock()
+        defer { self.thresholdsLock.unlock() }
+        return Set(self.thresholds.keys)
+    }
+
+    override var watchesAnything: Bool {
+        self.thresholdsLock.lock()
+        defer { self.thresholdsLock.unlock() }
+        return !self.thresholds.isEmpty
+    }
+
     public init(_ module: ModuleType) {
         super.init(module)
         for p in self.temperatureList {
@@ -43,6 +60,7 @@ class Notifications: NotificationsWrapper {
         }
         self.subviews.forEach({ $0.removeFromSuperview() })
         self.initIDs(values.map{$0.key})
+        self.setThresholds(values.compactMap { s in Double(s.notificationThreshold).map { (s.key, $0) } })
         
         var types: [SensorType] = []
         values.forEach { (s: Sensor_p) in
@@ -76,12 +94,21 @@ class Notifications: NotificationsWrapper {
         }
     }
     
+    private func setThresholds(_ list: [(String, Double)]) {
+        self.thresholdsLock.lock()
+        self.thresholds = Dictionary(list, uniquingKeysWith: { first, _ in first })
+        self.thresholdsLock.unlock()
+    }
+    
     internal func usageCallback(_ values: [Sensor_p]) {
-        let sensors = values.filter({ !$0.notificationThreshold.isEmpty })
+        self.thresholdsLock.lock()
+        let thresholds = self.thresholds
+        self.thresholdsLock.unlock()
+        guard !thresholds.isEmpty else { return }
         let title = localizedString("Sensor threshold")
         
-        for s in sensors {
-            if let threshold = Double(s.notificationThreshold) {
+        for s in values {
+            if let threshold = thresholds[s.key] {
                 let subtitle = localizedString("\(localizedString(s.name)): \(s.formattedPopupValue)")
                 self.checkDouble(id: s.key, value: s.value, threshold: threshold, title: title, subtitle: subtitle)
             }
@@ -91,5 +118,9 @@ class Notifications: NotificationsWrapper {
     @objc private func changeSensorNotificaion(_ sender: NSMenuItem) {
         guard let id = sender.identifier, let key = sender.representedObject as? String else { return }
         Store.shared.set(key: "sensor_\(id.rawValue)_notification", value: key)
+        self.thresholdsLock.lock()
+        self.thresholds[id.rawValue] = Double(key)
+        self.thresholdsLock.unlock()
+        refreshReaderDemand(self.module)
     }
 }

@@ -95,7 +95,10 @@ public class StackWidget: WidgetWrapper {
     
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        
+        self.drawingCache.draw(self, self.drawValues)
+    }
+    
+    private func drawValues() {
         var values: [Stack_t] = []
         var mode: StackMode = .auto
         self.queue.sync {
@@ -238,11 +241,15 @@ public class StackWidget: WidgetWrapper {
     public func setValues(_ values: [Stack_t]) {
         DispatchQueue.main.async(execute: {
             var tableNeedsToBeUpdated: Bool = false
+            var changed: Bool = false
             
             self.queue.sync {
                 values.forEach { (p: Stack_t) in
                     if let idx = self.values.firstIndex(where: { $0.key == p.key }) {
-                        self.values[idx].value = p.value
+                        if self.values[idx].value != p.value {
+                            self.values[idx].value = p.value
+                            changed = true
+                        }
                         return
                     }
                     tableNeedsToBeUpdated = true
@@ -253,13 +260,17 @@ public class StackWidget: WidgetWrapper {
                 if diff.count != self.values.count {
                     tableNeedsToBeUpdated = true
                 }
-                self.values = diff.sorted(by: { $0.index < $1.index })
+                // The order changes only with the set of values (or a reorder, which updates it itself).
+                self.values = tableNeedsToBeUpdated ? diff.sorted(by: { $0.index < $1.index }) : diff
             }
             
             if tableNeedsToBeUpdated {
                 self.orderTableView.update()
             }
-            self.needsDisplay = true
+            // The text is redrawn only when a shown value changed.
+            if changed || tableNeedsToBeUpdated {
+                self.contentDidChange()
+            }
         })
     }
     

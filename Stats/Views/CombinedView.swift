@@ -39,7 +39,13 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
     
     override init() {
         super.init()
-        
+
+        // Summary values are only formatted when the combined summary widget is showing.
+        Module.summaryNeeded = {
+            Store.shared.bool(key: "CombinedModules", defaultValue: false) && !Store.shared.bool(key: "pause", defaultValue: false)
+                && CombinedModulesWidget.current.isSummaryWidget
+        }
+
         modules.forEach { (m: Module) in
             m.menuBar.callback = { [weak self] in
                 if let s = self?.status, s {
@@ -56,7 +62,9 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
             }
         }
         
-        self.popup = PopupWindow(title: "Combined modules", module: .combined, view: Popup()) { _ in }
+        self.popup = PopupWindow(title: "Combined modules", module: .combined, view: Popup()) { visible in
+            Module.setPortalsVisible(visible)
+        }
         
         if self.status {
             self.enable()

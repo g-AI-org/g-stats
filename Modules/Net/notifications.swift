@@ -25,6 +25,7 @@ class Notifications: NotificationsWrapper {
     private var localIPState: Bool = false
     private var publicIPState: Bool = false
     private var wifiState: Bool = false
+    internal var watchesPublicIP: Bool { self.publicIPState }
     
     private var connection: Bool?
     private var connectionCount: Int = 0
@@ -82,7 +83,11 @@ class Notifications: NotificationsWrapper {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
+
+    override var watchesAnything: Bool {
+        self.connectionState || self.interfaceState || self.localIPState || self.publicIPState || self.wifiState
+    }
+
     internal func usageCallback(_ value: Network_Usage) {
         if !self.interfaceInit {
             if let name = value.interface?.BSDName {
@@ -206,6 +211,7 @@ class Notifications: NotificationsWrapper {
     @objc private func toggleConnectionState(_ sender: NSControl) {
         self.connectionState = controlState(sender)
         Store.shared.set(key: "\(self.module)_notifications_connection_state", value: self.connectionState)
+        refreshReaderDemand(self.module)
     }
     @objc private func changeWidgetConnectionThreshold(_ newValue: Int) {
         self.connectionThreshold = newValue
@@ -222,6 +228,7 @@ class Notifications: NotificationsWrapper {
     @objc private func toggleNPublicIPState(_ sender: NSControl) {
         self.publicIPState = controlState(sender)
         Store.shared.set(key: "\(self.module)_notifications_publicIP_state", value: self.publicIPState)
+        refreshReaderDemand(self.module)
     }
     @objc private func toggleWiFiState(_ sender: NSControl) {
         self.wifiState = controlState(sender)

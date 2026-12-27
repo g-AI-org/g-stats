@@ -36,6 +36,7 @@ public class SystemStats {
         get { Store.shared.bool(key: "remote_monitoring", defaultValue: true) }
         set {
             Store.shared.set(key: "remote_monitoring", value: newValue)
+            refreshReaderDemand("*")
             if !newValue {
                 self.mqtt.discardMetrics()
             }
@@ -226,8 +227,14 @@ public class SystemStats {
         if !enabled {
             self.mqtt.discardMetrics(for: module)
         }
+        refreshReaderDemand(module)
     }
-    
+
+    /// Whether Stats Remote publishes this module's readings, so its readers must keep running.
+    public func wantsMetrics(module: String) -> Bool {
+        self.shouldSendMetric(key: "\(module)@")
+    }
+
     fileprivate func shouldSendMetric(key: String) -> Bool {
         guard key != "Disk@SMARTReader" else { return false }
         guard self.monitoring && self.isAuthorized, let module = key.split(separator: "@").first else { return false }

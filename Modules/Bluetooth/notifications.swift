@@ -14,7 +14,10 @@ import Kit
 
 class Notifications: NotificationsWrapper {
     private var list: [String: Bool] = [:]
-    
+    /// Whether a paired device had a threshold at the last reading. Main thread only. Until the
+    /// first reading, assume one.
+    private var hasThreshold: Bool = true
+
     private let emptyView: EmptyView = EmptyView(msg: localizedString("No Bluetooth devices are available"))
     private var section: PreferencesSection = PreferencesSection()
     
@@ -31,8 +34,12 @@ class Notifications: NotificationsWrapper {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
+
+    override var watchesAnything: Bool { self.hasThreshold }
+
     internal func callback(_ list: [BLEDevice]) {
+        self.hasThreshold = list.contains(where: { Double($0.notificationThreshold) != nil })
+
         if Set(self.list.keys) != Set(list.map({ $0.id })) && !self.list.isEmpty {
             self.section.removeFromSuperview()
             self.section = PreferencesSection()

@@ -348,6 +348,7 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
             } else if field.identifier == NSUserInterfaceItemIdentifier("text") {
                 self.textValue = field.stringValue
                 Store.shared.set(key: "\(self.title)_textWidgetValue", value: self.textValue)
+                refreshReaderDemand(self.title)
             }
         }
     }

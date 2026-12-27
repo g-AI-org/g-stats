@@ -109,7 +109,10 @@ public class DB {
             try? fileManager.createDirectory(at: path, withIntermediateDirectories: true, attributes: nil)
             if let lldb = LLDB(path.appendingPathComponent("lldb").path) {
                 self.lldb = lldb
-                self.startHistoryTimer()
+                // History saved by an earlier run expires after a day. Prune it once, after launch.
+                self.historyQueue.asyncAfter(deadline: .now() + 60) { [weak self] in
+                    self?.cleanupHistory()
+                }
                 return
             }
         }
@@ -131,8 +134,6 @@ public class DB {
     
     public func insert(key: String, value: Codable, force: Bool = false) {
         self.queue.sync { self._values[key] = value }
-        guard let blobData = try? JSONEncoder().encode(value), let str = String(data: blobData, encoding: .utf8) else { return }
-        
         let now = Date()
         let shouldWrite: Bool = self.queue.sync {
             if !force, let ts = self._writeTS[key], (now.timeIntervalSince1970-ts.timeIntervalSince1970) < 30 {
@@ -141,7 +142,8 @@ public class DB {
             self._writeTS[key] = now
             return true
         }
-        guard shouldWrite else { return }
+        // encode only what will actually be written
+        guard shouldWrite, let blobData = try? JSONEncoder().encode(value), let str = String(data: blobData, encoding: .utf8) else { return }
         
         self.lldb?.insert(key, value: str)
     }
@@ -159,6 +161,7 @@ public class DB {
         self.historyValues(object, path: "", values: &values)
         
         self.historyQueue.async {
+            self.startHistoryTimer()
             let cutoff = Date().addingTimeInterval(-self.historyRetention)
             var start = max(at.addingTimeInterval(-min(duration, self.historyRetention)), cutoff)
             guard start < at else { return }
@@ -305,7 +308,10 @@ public class DB {
         }
     }
     
+    /// Saves history once a minute, from the first recorded sample on. Until a reader records
+    /// history, nothing wakes. Runs on the history queue.
     private func startHistoryTimer() {
+        guard self.historyTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: self.historyQueue)
         timer.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
@@ -313,9 +319,6 @@ public class DB {
         }
         timer.resume()
         self.historyTimer = timer
-        self.historyQueue.async { [weak self] in
-            self?.cleanupHistory()
-        }
     }
     
     private func clean(_ key: String) {

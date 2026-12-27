@@ -11,7 +11,9 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>$(PRODUCT_NAME)</string>
+	<string>System Manager</string>
+	<key>CFBundleDisplayName</key>
+	<string>System Manager</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -19,7 +21,7 @@
 	<key>CFBundleVersion</key>
 	<string>856</string>
 	<key>Description</key>
-	<string>Simple macOS system monitor in your menu bar</string>
+	<string>System Manager macOS host for monitoring and storage management</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>

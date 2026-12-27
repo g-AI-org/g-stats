@@ -91,7 +91,10 @@ public class Mini: WidgetWrapper {
     
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        
+        self.drawingCache.draw(self, self.drawValue)
+    }
+    
+    private func drawValue() {
         var value: Double = 0
         var pressureLevel: RAMPressure = .normal
         var colorZones: colorZones = (0.6, 0.8)
@@ -155,7 +158,7 @@ public class Mini: WidgetWrapper {
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
+            self.contentDidChange()
         })
     }
     
@@ -167,7 +170,7 @@ public class Mini: WidgetWrapper {
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
+            self.contentDidChange()
         })
     }
     
@@ -183,7 +186,7 @@ public class Mini: WidgetWrapper {
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
+            self.contentDidChange()
         })
     }
     
@@ -195,7 +198,7 @@ public class Mini: WidgetWrapper {
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
+            self.contentDidChange()
         })
     }
     
@@ -207,7 +210,7 @@ public class Mini: WidgetWrapper {
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
+            self.contentDidChange()
         })
     }
     

@@ -12,6 +12,47 @@
 import Cocoa
 import Kit
 
+public enum ComputePowerBand: String, CaseIterable {
+    case efficiency, performance, superCores, gpu
+
+    public static let cpuBands: [Self] = [.efficiency, .performance, .superCores]
+
+    public func watts(in sample: ComputePowerSample?) -> Double? {
+        switch self {
+        case .efficiency: return sample?.efficiency
+        case .performance: return sample?.performance
+        case .superCores: return sample?.superCores
+        case .gpu: return sample?.gpu
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .efficiency: return localizedString("Efficiency cores")
+        case .performance: return localizedString("Performance cores")
+        case .superCores: return localizedString("Super cores")
+        case .gpu: return localizedString("GPU")
+        }
+    }
+
+    public var color: SColor {
+        let fallback = self.defaultColor
+        let key = Store.shared.string(key: self.preferenceKey, defaultValue: fallback.key)
+        return SColor.fromString(key, defaultValue: fallback)
+    }
+
+    private var defaultColor: SColor {
+        switch self {
+        case .efficiency: return .m5ProBlue
+        case .performance: return .secondOrange
+        case .superCores: return .pink
+        case .gpu: return .secondPurple
+        }
+    }
+
+    fileprivate var preferenceKey: String { "Compute_color_\(self.rawValue)" }
+}
+
 internal class Settings: NSStackView, Settings_v {
     private var usagePerCoreState: Bool = false
     private var hyperthreadState: Bool = false
@@ -20,6 +61,7 @@ internal class Settings: NSStackView, Settings_v {
     private var updateTopIntervalValue: Int = 1
     private var numberOfProcesses: Int = 8
     private var clustersGroupState: Bool = false
+    private var computeColorPickers: [ComputePowerBand: SColorSelectView] = [:]
     
     private let title: String
     private var hasHyperthreadingCores = false
@@ -186,6 +228,57 @@ internal class Settings: NSStackView, Settings_v {
         self.callback()
     }
     
+    func computeColorSettings() -> PreferencesSection {
+        self.computeColorPickers.removeAll()
+        let reset = self.buttonView(#selector(self.resetComputeColors), text: localizedString("Reset"))
+        let section = PreferencesSection([
+            PreferencesRow(localizedString("Streamgraph colors"), component: reset)
+        ])
+        for band in ComputePowerBand.allCases.reversed() {
+            let action: Selector
+            switch band {
+            case .gpu: action = #selector(self.setGPUColor(_:))
+            case .efficiency: action = #selector(self.setEfficiencyColor(_:))
+            case .performance: action = #selector(self.setPerformanceColor(_:))
+            case .superCores: action = #selector(self.setSuperColor(_:))
+            }
+            let picker = self.colorSelectView(action: action, items: SColor.allColors + [.m5ProBlue], selected: band.color.key)
+            self.computeColorPickers[band] = picker
+            section.add(PreferencesRow(band.label, component: picker))
+        }
+        return section
+    }
+
+    @objc private func setGPUColor(_ sender: NSMenuItem) {
+        self.setComputeColor(.gpu, sender)
+    }
+
+    @objc private func setEfficiencyColor(_ sender: NSMenuItem) {
+        self.setComputeColor(.efficiency, sender)
+    }
+
+    @objc private func setPerformanceColor(_ sender: NSMenuItem) {
+        self.setComputeColor(.performance, sender)
+    }
+
+    @objc private func setSuperColor(_ sender: NSMenuItem) {
+        self.setComputeColor(.superCores, sender)
+    }
+
+    private func setComputeColor(_ band: ComputePowerBand, _ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        Store.shared.set(key: band.preferenceKey, value: key)
+        NotificationCenter.default.post(name: .computeColorsChanged, object: nil)
+    }
+
+    @objc private func resetComputeColors() {
+        for band in ComputePowerBand.allCases {
+            Store.shared.remove(band.preferenceKey)
+            self.computeColorPickers[band]?.setSelection(band.color)
+        }
+        NotificationCenter.default.post(name: .computeColorsChanged, object: nil)
+    }
+
     @objc func toggleClustersGroup(_ sender: NSControl) {
         self.clustersGroupState = controlState(sender)
         Store.shared.set(key: "\(self.title)_clustersGroup", value: self.clustersGroupState)

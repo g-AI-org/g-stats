@@ -132,6 +132,8 @@ open class Window: NSStackView {
         fatalError("init(coder:) has not been implemented")
     }
     
+    public var isShowingSettings: Bool { self.settingsView?.isHidden == false }
+
     public func setState(_ newState: Bool) {
         toggleNSControlState(self.enableControl, state: newState ? .on : .off)
         self.previewScrollView?.setAccessibilityHidden(!newState)

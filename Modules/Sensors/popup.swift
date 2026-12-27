@@ -22,6 +22,10 @@ internal class Popup: PopupWrapper {
     private let settingsView: NSStackView = NSStackView()
     private let sensorsCache = PopupCache<[Sensor_p]>()
     
+    /// The per-sensor charts that open when a sensor row is clicked.
+    public private(set) lazy var history = HistoryRecording(module: self.title, key: "sensors")
+    override var historyRecordings: [HistoryRecording] { [self.history] }
+
     private var fanControlState: Bool {
         get { Store.shared.bool(key: "Sensors_fanControl", defaultValue: true) }
         set { Store.shared.set(key: "Sensors_fanControl", value: newValue) }
@@ -84,11 +88,18 @@ internal class Popup: PopupWrapper {
         }
         
         self.subviews.forEach({ $0.removeFromSuperview() })
+        self.list = [:]
         if !reload {
             self.settingsView.subviews.filter({ $0.identifier == NSUserInterfaceItemIdentifier("sensor") }).forEach { v in
                 v.removeFromSuperview()
             }
         }
+        
+        let historyHeader = HistoryHeader(title: localizedString("Sensor history"), history: self.history) { [weak self] _ in
+            self?.sensorHistoryChanged()
+        }
+        historyHeader.widthAnchor.constraint(equalToConstant: Constants.Popup.width).isActive = true
+        self.addArrangedSubview(historyHeader)
         
         if !fans.isEmpty {
             let separator = SeparatorView(
@@ -107,7 +118,7 @@ internal class Popup: PopupWrapper {
             fans.forEach { (f: Sensor_p) in
                 if let fan = f as? Fan {
                     if f.isComputed {
-                        let sensor = SensorView(fan, width: self.frame.width, toggleable: false) {}
+                        let sensor = SensorView(fan, width: self.frame.width, toggleable: false, hasChart: false) {}
                         self.list[fan.key] = sensor
                         container.addArrangedSubview(sensor)
                     } else {
@@ -170,7 +181,7 @@ internal class Popup: PopupWrapper {
             self.addArrangedSubview(separatorView(localizedString(typ.rawValue), width: self.frame.width))
             groups.forEach { (group: SensorGroup) in
                 filtered.filter{ $0.group == group }.forEach { (s: Sensor_p) in
-                    let sensor = SensorView(s, width: self.frame.width) { [weak self] in
+                    let sensor = SensorView(s, width: self.frame.width, toggleable: self.history.isShown) { [weak self] in
                         self?.recalculateHeight()
                     }
                     self.addArrangedSubview(sensor)
@@ -186,15 +197,21 @@ internal class Popup: PopupWrapper {
     }
     
     internal func usageCallback(_ values: [Sensor_p]) {
-        DispatchQueue.main.async(execute: {
-            values.filter({ $0 is Sensor }).forEach { (s: Sensor_p) in
-                if let sensor = self.list[s.key] as? SensorView {
+        if self.history.shouldRecord(visible: self.isShown) {
+            DispatchQueue.main.async {
+                values.forEach { (s: Sensor_p) in
+                    guard s is Sensor, let sensor = self.list[s.key] as? SensorView else { return }
                     sensor.addHistoryPoint(s)
                 }
             }
-            
-            self.sensorsCache.apply(values, visible: self.window?.isVisible ?? false, render: self.renderSensors)
-        })
+        }
+        self.apply(values, to: self.sensorsCache, render: self.renderSensors)
+    }
+    
+    private func sensorHistoryChanged() {
+        let shown = self.history.isShown
+        self.list.values.compactMap({ $0 as? SensorView }).forEach { $0.setChartAvailable(shown) }
+        self.recalculateHeight()
     }
     
     private func renderSensors(_ values: [Sensor_p]) {
@@ -260,13 +277,15 @@ internal class SensorView: NSStackView {
     private var chartView: ChartSensorView!
     
     private var openned: Bool = false
+    private let hasChart: Bool
     
     private var fanValueState: FanValue {
         FanValue(rawValue: Store.shared.string(key: "Sensors_popup_fanValue", defaultValue: FanValue.percentage.rawValue)) ?? .percentage
     }
     
-    public init(_ sensor: Sensor_p, width: CGFloat, toggleable: Bool = true, callback: @escaping (() -> Void)) {
+    public init(_ sensor: Sensor_p, width: CGFloat, toggleable: Bool = true, hasChart: Bool = true, callback: @escaping (() -> Void)) {
         self.sizeCallback = callback
+        self.hasChart = hasChart
         
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 22))
         
@@ -303,6 +322,16 @@ internal class SensorView: NSStackView {
         self.chartView.update(sensor.localValue, sensor.unit)
     }
     
+    /// Lets the row open its chart, or closes the chart and drops its history.
+    public func setChartAvailable(_ available: Bool) {
+        self.valueView.isToggleable = available && self.hasChart
+        guard !available else { return }
+        self.chartView.clear()
+        if self.openned {
+            self.open()
+        }
+    }
+    
     private func open() {
         if self.openned {
             self.chartView.removeFromSuperview()
@@ -327,7 +356,13 @@ internal class ValueSensorView: NSStackView {
     }()
     private var valueView: ValueField = ValueField(frame: NSRect.zero)
     
-    private let isToggleable: Bool
+    public var isToggleable: Bool {
+        didSet {
+            if !self.isToggleable {
+                self.layer?.backgroundColor = .none
+            }
+        }
+    }
     
     public init(_ sensor: Sensor_p, width: CGFloat, toggleable: Bool = true, callback: @escaping (() -> Void)) {
         self.callback = callback
@@ -347,7 +382,7 @@ internal class ValueSensorView: NSStackView {
         self.addArrangedSubview(self.labelView)
         self.addArrangedSubview(self.valueView)
         
-        if self.isToggleable {
+        do {
             self.addTrackingArea(NSTrackingArea(
                 rect: NSRect(x: 0, y: 0, width: self.frame.width, height: 22),
                 options: [NSTrackingArea.Options.activeAlways, NSTrackingArea.Options.mouseEnteredAndExited, NSTrackingArea.Options.activeInActiveApp],
@@ -429,6 +464,10 @@ internal class ChartSensorView: NSStackView {
             chart.setSuffix(suffix)
         }
         chart.addValue(value/100)
+    }
+    
+    public func clear() {
+        self.chart?.clear()
     }
 }
 

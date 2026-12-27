@@ -80,13 +80,33 @@ public struct module_c {
 }
 
 open class Module {
+    public static var computeContent: ((String) -> Popup_p?)?
+    public static var computeModeActive = false
+
     public var config: module_c
     
     public var available: Bool = false
     public var enabled: Bool = false
     
     public var menuBar: MenuBar
-    public var window: Window? = nil
+    /// The settings page. It is built the first time it is shown, so a launch does not pay for a view
+    /// tree, with all its menus, for every module.
+    public var window: Window? {
+        if let window = self.builtWindow { return window }
+        guard self.available else { return nil }
+        let window = Window(
+            config: self.config,
+            widgets: self.menuBar.widgets,
+            modulePreview: self.previewView,
+            moduleSettings: self.settingsView,
+            popupSettings: self.popupView,
+            notificationsSettings: self.notificationsView
+        )
+        window.setState(self.enabled)
+        self.builtWindow = window
+        return window
+    }
+    private var builtWindow: Window? = nil
     public let portal: Portal_p?
     
     public var name: String { config.name }
@@ -97,6 +117,17 @@ open class Module {
     public var userDefaults: UserDefaults? = UserDefaults(suiteName: "\(Bundle.main.object(forInfoDictionaryKey: "TeamId") as! String).eu.exelban.Stats.widgets")
     
     public var popupKeyboardShortcut: [UInt16] { self.popupView?.keyboardShortcut ?? [] }
+    public var popupContent: Popup_p? { self.popupView }
+
+    public func setPopupExternallyVisible(_ visible: Bool) {
+        guard self.available, self.popupVisible != visible else { return }
+        self.popupVisible = visible
+        self.updateReaderVisibility()
+    }
+
+    public func restorePopupContent() {
+        self.popup?.restoreOwnContent()
+    }
     
     public let moduleType: ModuleType
     
@@ -158,7 +189,12 @@ open class Module {
         NotificationCenter.default.addObserver(self, selector: #selector(listenForPopupToggle), name: .togglePopup, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(listenForToggleWidget), name: .toggleWidget, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(listenForWindowOpen), name: .openWindow, object: nil)
-        
+        NotificationCenter.default.addObserver(self, selector: #selector(listenForDemandChange), name: .readerDemandChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(listenForComputeVisibility), name: .computeVisibilityChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(listenForSharedConsumers), name: .remoteState, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(listenForSharedConsumers), name: .toggleOneView, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(listenForSharedConsumers), name: .moduleRearrange, object: nil)
+
         // swiftlint:disable empty_count
         if self.config.widgetsConfig.count != 0 {
             // swiftlint:enable empty_count
@@ -166,16 +202,6 @@ open class Module {
         } else {
             debug("Module started without widget", log: self.log)
         }
-        
-        self.window = Window(
-            config: self.config,
-            widgets: self.menuBar.widgets,
-            modulePreview: self.previewView,
-            moduleSettings: self.settingsView,
-            popupSettings: self.popupView,
-            notificationsSettings: self.notificationsView
-        )
-        self.window?.setState(self.enabled)
         
         self.popup = PopupWindow(title: self.config.name, module: self.moduleType, view: self.popupView, visibilityCallback: self.popupVisibilityCallback)
     }
@@ -220,7 +246,7 @@ open class Module {
         self.userDefaults?.set(true, forKey: "\(self.config.name)_state")
         self.startReaders()
         self.menuBar.enable()
-        self.window?.setState(self.enabled)
+        self.builtWindow?.setState(self.enabled)
         debug("Module enabled", log: self.log)
     }
     
@@ -240,7 +266,7 @@ open class Module {
         }
         self.popupVisible = false
         self.menuBar.disable()
-        self.window?.setState(self.enabled)
+        self.builtWindow?.setState(self.enabled)
         self.popup?.setIsVisible(false)
         debug("Module disabled", log: self.log)
     }
@@ -249,8 +275,11 @@ open class Module {
         self.readers = list.filter({ $0 != nil }).map({ $0! as Reader_p })
     }
     
+    /// Whether anything shows module summaries. Set by the combined-modules view.
+    public static var summaryNeeded: () -> Bool = { true }
+    
     public func summaryCallback(_ value: Double?) {
-        guard self.config.hasSummary else { return }
+        guard self.config.hasSummary, value == nil || Module.summaryNeeded() else { return }
         
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -279,54 +308,139 @@ open class Module {
     
     // call when popup appear/disappear
     private func popupVisibilityCallback(_ state: Bool) {
+        if state { ScreenPresence.noteInteraction() }
         self.popupVisible = state
         self.updateReaderVisibility()
     }
-    
+
     @objc private func listenForWindowOpen(_ notification: Notification) {
         guard let state = notification.userInfo?["state"] as? Bool else { return }
+        if state { ScreenPresence.noteInteraction() }
         self.settingsVisible = state && (notification.userInfo?["module"] as? String == self.config.name)
         self.updateReaderVisibility()
     }
     
-    private func readerHasVisibleConsumer(_ reader: Reader_p) -> Bool {
-        // Regular readers can enter sleep mode while either view is already open.
-        let shared = reader.sleep || (!reader.popup && !reader.preview)
-        return self.enabled && (
-            (self.popupVisible && (reader.popup || shared)) ||
-            (self.settingsVisible && (reader.preview || shared))
-        )
+    /// Whether the popup is on screen, including when Compute shows this module's content.
+    public var isPopupVisible: Bool { self.popupVisible }
+    /// Whether this module's settings page is on screen.
+    public var isSettingsVisible: Bool { self.settingsVisible }
+    
+    /// Whether the combined-modules popup, which shows every module's portal, is on screen.
+    public private(set) static var portalsVisible: Bool = false
+    
+    public static func setPortalsVisible(_ visible: Bool) {
+        guard Module.portalsVisible != visible else { return }
+        Module.portalsVisible = visible
+        NotificationCenter.default.post(name: .readerDemandChanged, object: nil, userInfo: ["module": "*"])
     }
     
+    /// Whether something outside the popup and settings page shows this module's main readings:
+    /// a menu bar widget, the combined summary, Stats Remote, or the macOS desktop widgets.
+    /// Readers add their own consumers (notifications, background history) in `demand`.
+    public var hasBackgroundConsumers: Bool {
+        self.hasBackgroundConsumers()
+    }
+
+    /// `hasBackgroundConsumers`, for a reader that only some widgets, or neither the summary nor the
+    /// desktop widgets, use.
+    public func hasBackgroundConsumers(widgets: (SWidget) -> Bool = { _ in true }, summary: Bool = true, desktopWidgets: Bool = true) -> Bool {
+        if SystemStats.shared.wantsMetrics(module: self.config.name) { return true }
+        // Everything else shows the readings on this Mac's screen.
+        guard ScreenPresence.isSeen else { return false }
+        if self.menuBar.activeWidgets.contains(where: widgets) { return true }
+        if summary && self.config.hasSummary && Module.summaryNeeded() { return true }
+        return desktopWidgets && (self.userDefaults?.bool(forKey: "systemWidgetsUpdates_state") ?? false)
+    }
+
+    /// Whether something needs this module's readings while nobody can see the screen: Stats Remote,
+    /// an enabled notification, history that records in the background, or a module's own consumer.
+    private var hasUnseenConsumers: Bool {
+        if SystemStats.shared.wantsMetrics(module: self.config.name) { return true }
+        if self.notificationsView?.watchesAnything == true { return true }
+        if let popup = self.popupView as? PopupWrapper, popup.historyRecordings.contains(where: \.needsDataWhileHidden) { return true }
+        return self.needsReadingsWhileUnseen
+    }
+
+    /// A module's own reason to keep reading while nobody can see the screen, such as a running
+    /// total that must not miss time.
+    open var needsReadingsWhileUnseen: Bool { false }
+
+    /// A reader runs only while something will show its result: the popup, the settings page, or a
+    /// consumer named by the reader's `demand` (widgets, notifications, background history).
+    private func readerIsNeeded(_ reader: Reader_p) -> Bool {
+        guard self.enabled else { return false }
+        let seen = ScreenPresence.isSeen
+        guard seen || self.hasUnseenConsumers else { return false }
+        // Regular readers can enter sleep mode while either view is already open.
+        let shared = reader.sleep || (!reader.popup && !reader.preview)
+        if seen && self.popupVisible && (reader.popup || shared) { return true }
+        if seen && self.settingsVisible && (reader.preview || shared) { return true }
+        if seen && Module.portalsVisible && self.portal != nil && shared { return true }
+        if let demand = reader.demand { return demand() }
+        return !reader.popup && !reader.preview && !reader.sleep
+    }
+
     private func startReaders() {
         self.readers.forEach { reader in
             reader.initStoreValues(title: self.config.name)
-            if self.readerHasVisibleConsumer(reader) {
+            if self.readerIsNeeded(reader) {
                 reader.unlock()
             } else {
                 reader.lock()
             }
+            // A locked reader stays idle, but still sets up what it listens to, such as power events.
             reader.start()
         }
+        self.readerDemandDidChange()
     }
+    
+    /// Called on the main thread after the module re-checked what its readers must do, for modules
+    /// that also narrow what a running reader reads.
+    open func readerDemandDidChange() {}
     
     private func updateReaderVisibility() {
         self.readers.forEach { reader in
-            let visible = self.readerHasVisibleConsumer(reader)
-            if visible {
+            let needed = self.readerIsNeeded(reader)
+            // Only a change starts or pauses a reader: some readers reset state when they start.
+            if needed {
                 reader.unlock()
-            } else {
-                reader.lock()
-            }
-            guard reader.popup || reader.preview || reader.sleep else { return }
-            
-            if visible {
+                guard !reader.active else { return }
                 reader.initStoreValues(title: self.config.name)
                 reader.start()
             } else {
+                reader.lock()
+                guard reader.active else { return }
                 reader.pause()
             }
         }
+        self.readerDemandDidChange()
+    }
+    
+    /// Re-checks which readers must run, after a widget, notification or history setting changed.
+    public func refreshReaderDemand() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.refreshReaderDemand() }
+            return
+        }
+        guard self.enabled else { return }
+        self.updateReaderVisibility()
+    }
+    
+    @objc private func listenForDemandChange(_ notification: Notification) {
+        let module = notification.userInfo?["module"] as? String
+        guard module == self.config.name || module == "*" else { return }
+        self.refreshReaderDemand()
+    }
+    
+    /// Stats Remote, the combined view and the module order can change what any reader serves,
+    /// including while nobody can see the screen.
+    @objc private func listenForSharedConsumers() {
+        self.refreshReaderDemand()
+    }
+
+    @objc private func listenForComputeVisibility() {
+        guard self.config.name == "CPU" || self.config.name == "GPU" else { return }
+        self.refreshReaderDemand()
     }
     
     @objc private func listenForPopupToggle(_ notification: Notification) {
@@ -345,6 +459,18 @@ open class Module {
         }
         
         if popup.occlusionState.rawValue == 8192 || reopen {
+            if self.config.name == "CPU" {
+                if Module.computeModeActive, let page = notification.userInfo?["computePage"] as? String {
+                    popup.setComputeSlider(true, page: page)
+                    if let view = Module.computeContent?(page) {
+                        popup.showComputeContent(view)
+                    }
+                    NotificationCenter.default.post(name: .computePopupPage, object: nil, userInfo: ["module": page])
+                } else {
+                    popup.setComputeSlider(false, page: "CPU")
+                    popup.restoreOwnContent()
+                }
+            }
             popup.contentView?.invalidateIntrinsicContentSize()
             
             let windowCenter = popup.contentView!.intrinsicContentSize.width / 2
@@ -410,5 +536,6 @@ open class Module {
         if !isEmpty && !self.enabled {
             NotificationCenter.default.post(name: .toggleModule, object: nil, userInfo: ["module": self.config.name, "state": true])
         }
+        self.refreshReaderDemand()
     }
 }

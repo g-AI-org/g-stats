@@ -38,6 +38,7 @@ internal class Settings: NSStackView, Settings_v {
     private var numberOfProcesses: Int = 8
     private var selectedGPU: String
     private var showTypeValue: Bool = false
+    private var showStockHistory: Bool = false
     
     private let title: String
     
@@ -56,6 +57,7 @@ internal class Settings: NSStackView, Settings_v {
         self.updateTopIntervalValue = Store.shared.int(key: "\(self.title)_updateTopInterval", defaultValue: self.updateTopIntervalValue)
         self.numberOfProcesses = Store.shared.int(key: "\(self.title)_processes", defaultValue: self.numberOfProcesses)
         self.showTypeValue = Store.shared.bool(key: "\(self.title)_showType", defaultValue: self.showTypeValue)
+        self.showStockHistory = Store.shared.bool(key: "GPU_popup_stockCharts", defaultValue: self.showStockHistory)
         
         super.init(frame: NSRect(x: 0, y: 0, width: 0, height: 0))
         
@@ -87,6 +89,14 @@ internal class Settings: NSStackView, Settings_v {
         )))
         #endif
         self.addArrangedSubview(PreferencesSection(rows))
+
+        self.addArrangedSubview(PreferencesSection([
+            PreferencesRow(
+                localizedString("Use stock GPU history chart"),
+                localizedString("Shows the original GPU utilization line chart."),
+                component: switchView(action: #selector(self.toggleStockHistory(_:)), state: self.showStockHistory)
+            )
+        ]))
         
         #if arch(arm64)
         self.addArrangedSubview(PreferencesSection([
@@ -177,6 +187,11 @@ internal class Settings: NSStackView, Settings_v {
     @objc private func toggleShowType(_ sender: NSControl) {
         self.showTypeValue = controlState(sender)
         Store.shared.set(key: "\(self.title)_showType", value: self.showTypeValue)
+        self.callback()
+    }
+    @objc private func toggleStockHistory(_ sender: NSControl) {
+        self.showStockHistory = controlState(sender)
+        Store.shared.set(key: "GPU_popup_stockCharts", value: self.showStockHistory)
         self.callback()
     }
 }

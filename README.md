@@ -1,4 +1,21 @@
-# Stats
+# System Manager for macOS
+
+This checkout is the native Swift/AppKit host evolved from g-stats. It keeps the existing menu bar monitoring modules, sampling and demand lifecycle, while adding a Storage settings page backed by the shared Rust helper in the sibling `system-manager` workspace. The app renders the name **System Manager**; bundle identifier and executable names remain g-stats-compatible during this migration.
+
+Storage inventory and GPT planning are computed by `system-manager-bridge`; this app has no separate disk model or planner. Set `SYSTEM_MANAGER_BRIDGE` to an executable helper for local development, or build through the Xcode project to bundle `Contents/Helpers/system-manager-bridge`. The app's inherited upstream Stats update channel is disabled in the System Manager build until a System Manager release channel exists.
+
+The download and Homebrew instructions below describe upstream Stats releases. They do not install this in-development System Manager host.
+
+## Build this working checkout
+
+From this checkout, open the Storage page with the repository's hardware-in-the-loop build and launch flow:
+
+```sh
+make hil HIL_PAGE=Storage
+make hil-status
+```
+
+The HIL script selects `/Applications/Xcode.app` when `xcode-select` points at Command Line Tools. For a standalone Xcode build in that setup, prefix the command with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. The Xcode target builds the sibling Rust helper for the selected macOS architecture. Set `SM_SYSTEM_MANAGER_DIR` if the shared Rust workspace is not at `../system-manager`. For request shapes, safety checks, and current verification status, see the [System Manager architecture guide](../../smart-boot-menu/docs/system-manager-architecture.html).
 
 <a href="https://github.com/exelban/stats/releases"><p align="center"><img src="https://cdn.mac-stats.com/assets/icon.png" width="120"></p></a>
 
@@ -114,7 +131,7 @@ If you have concerns about these requests, you have a few options:
 If you want to develop a new feature, or you've found something that doesn't work, the first step is to open an issue so the feature or problem can be discussed. Pull requests should only be opened for existing issues and after discussion; otherwise, they may be closed automatically. There are a few cases where this can be skipped: language changes, and contributors who have already made significant contributions and whose implementations align well with the project.
 
 ## Open source, but not open contribution
-Stats is an open-source project: the full source code is available under the MIT license, and you are free to read it, learn from it, fork it, and build your own version of the app.
+g-stats is an open-source fork of Stats, distributed under AGPL-3.0-only. See [Licensing](#license) for the upstream and bundled component notices.
 
 However, it is not an open-contribution project. Stats is developed and maintained by a single person, and keeping the project stable and coherent takes priority over accepting every proposed change. Reviewing external code, testing it across different Macs and macOS versions, and maintaining it afterward often takes more time than writing it in the first place.
 
@@ -164,4 +181,6 @@ The best ways to support the project are reporting bugs, improving translations,
 You can help by adding a new language or improving the existing translation.
 
 ## License
-[MIT License](https://github.com/exelban/stats/blob/master/LICENSE)
+g-stats uses the [GNU Affero General Public License, version 3 only](LICENSE), with the same license text as 0SFS. See [NOTICE](NOTICE), the [upstream Stats MIT license](LICENSES/Stats-MIT.txt), and the [LevelDB](Kit/lldb/LICENSE.txt) and [Snappy](Kit/lldb/Snappy-LICENSE.txt) notices.
+
+The checked-in license text can be compared with the shared g-AI checkout by running `../licensing/use-agpl.sh check .`.

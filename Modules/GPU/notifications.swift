@@ -45,6 +45,10 @@ class Notifications: NotificationsWrapper {
         fatalError("init(coder:) has not been implemented")
     }
     
+    /// Whether a usage notification needs readings while the popup is closed.
+    internal var watchesUsage: Bool { self.usageState }
+    override var watchesAnything: Bool { self.usageState }
+
     internal func usageCallback(_ value: Double) {
         let title = localizedString("GPU usage threshold")
         
@@ -57,6 +61,7 @@ class Notifications: NotificationsWrapper {
     @objc private func toggleUsage(_ sender: NSControl) {
         self.usageState = controlState(sender)
         Store.shared.set(key: "\(self.module)_notifications_usage_state", value: self.usageState)
+        refreshReaderDemand(self.module)
     }
     @objc private func changeUsage(_ newValue: Int) {
         self.usageLevel = newValue

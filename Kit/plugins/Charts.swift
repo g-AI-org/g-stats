@@ -180,7 +180,45 @@ public class ChartView: NSView {
         self.stateQueue.async(flags: .barrier, execute: block)
     }
     
+    // Tracks whether the chart's window is on screen, so hidden charts never wake the main thread.
+    private var onScreenState: Bool = false
+    private weak var observedWindow: NSWindow?
+
+    fileprivate var isOnScreen: Bool {
+        self.read { self.onScreenState }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard self.observedWindow !== self.window else { return }
+        if let previous = self.observedWindow {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: previous)
+        }
+        self.observedWindow = self.window
+        if let window = self.window {
+            NotificationCenter.default.addObserver(self, selector: #selector(self.windowOcclusionChanged),
+                                                   name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        }
+        self.windowOcclusionChanged()
+    }
+
+    @objc private func windowOcclusionChanged() {
+        var visible = false
+        if let window = self.window {
+            // Menu bar widgets are drawn whenever they change; only popups and the settings window can hide.
+            visible = window.level.rawValue >= NSWindow.Level.statusBar.rawValue
+                || (window.isVisible && window.occlusionState.contains(.visible))
+        }
+        let appeared = visible && !self.isOnScreen
+        self.stateQueue.sync(flags: .barrier) { self.onScreenState = visible }
+        // Values recorded while hidden are drawn once, when the chart becomes visible.
+        if appeared {
+            self.needsDisplay = true
+        }
+    }
+
     fileprivate func displayIfVisible() {
+        guard self.isOnScreen else { return }
         self.onMain { [weak self] in
             guard let self, self.window?.isVisible ?? false else { return }
             self.needsDisplay = true
@@ -222,6 +260,7 @@ public class ChartView: NSView {
     }
     
     fileprivate func fadeOrDisplay() {
+        guard self.isOnScreen else { return }
         self.onMain { [weak self] in
             guard let self, self.window?.isVisible ?? false else { return }
             if self.animationsAllowed {
@@ -593,21 +632,25 @@ public class LineChartView: ChartView {
         self.write {
             let n = self.points.count
             guard n > 0 else { return }
-            
-            if let stats = self.intervalStatsLocked() {
-                let gap = value.ts.timeIntervalSince(stats.lastTs)
-                if gap >= 2.0, gap > stats.typical * 1.5 {
-                    let missing = min(Int((gap / stats.typical).rounded()) - 1, n - 1)
+
+            var contiguous = self.lastPointTs != nil
+            if let lastTs = self.lastPointTs, let typical = self.typicalIntervalLocked {
+                let gap = value.ts.timeIntervalSince(lastTs)
+                if gap >= 2.0, gap > typical * 1.5 {
+                    let missing = min(Int((gap / typical).rounded()) - 1, n - 1)
                     for _ in 0..<max(0, missing) {
                         self.points[self.head] = nil
                         self.head = (self.head + 1) % n
                     }
+                    contiguous = false
                 }
             }
-            
+            self.notePointLocked(value.ts, contiguous: contiguous)
+
             self.points[self.head] = value
             self.head = (self.head + 1) % n
         }
+        guard self.isOnScreen else { return }
         self.onMain { [weak self] in
             guard let self, self.window?.isVisible ?? false else { return }
             let state = self.read { (n: self.points.count, xLegend: self.xLegend, yLegend: self.yLegend) }
@@ -641,31 +684,88 @@ public class LineChartView: ChartView {
         return result
     }
     
-    private func intervalStatsLocked() -> (lastTs: Date, typical: TimeInterval)? {
-        var deltas: [TimeInterval] = []
-        var prev: Date?
-        var lastTs: Date?
-        let n = self.points.count
-        for i in 0..<n {
-            let p = self.points[(self.head + i) % n]
-            if let p {
-                if let prev {
-                    let d = p.ts.timeIntervalSince(prev)
-                    if d > 0 { deltas.append(d) }
+    // The typical sample interval is the median of the latest few gaps, kept incrementally instead of
+    // sorting the whole history on every sample.
+    private static let intervalSampleCount = 15
+    private var lastPointTs: Date? = nil
+    private var recentIntervals: [TimeInterval] = []
+    private var typicalIntervalCache: TimeInterval? = nil
+
+    private var typicalIntervalLocked: TimeInterval? {
+        self.typicalIntervalCache
+    }
+
+    private func notePointLocked(_ ts: Date, contiguous: Bool) {
+        if contiguous, let last = self.lastPointTs {
+            let d = ts.timeIntervalSince(last)
+            if d > 0 {
+                self.recentIntervals.append(d)
+                if self.recentIntervals.count > Self.intervalSampleCount {
+                    self.recentIntervals.removeFirst(self.recentIntervals.count - Self.intervalSampleCount)
                 }
-                prev = p.ts
-                lastTs = p.ts
-            } else {
-                prev = nil
+                self.updateTypicalIntervalLocked()
             }
         }
-        guard let lastTs, deltas.count >= 2 else { return nil }
-        deltas.sort()
-        return (lastTs, deltas[deltas.count / 2])
+        self.lastPointTs = ts
     }
-    
+
+    private func updateTypicalIntervalLocked() {
+        guard self.recentIntervals.count >= 2 else {
+            self.typicalIntervalCache = nil
+            return
+        }
+        let sorted = self.recentIntervals.sorted()
+        self.typicalIntervalCache = sorted[sorted.count / 2]
+    }
+
+    private func rebuildIntervalStatsLocked() {
+        self.lastPointTs = nil
+        self.recentIntervals.removeAll(keepingCapacity: true)
+        var previous: Date? = nil
+        for point in self.orderedPointsLocked() {
+            guard let point else {
+                previous = nil
+                continue
+            }
+            if let previous {
+                let d = point.ts.timeIntervalSince(previous)
+                if d > 0 { self.recentIntervals.append(d) }
+            }
+            previous = point.ts
+            self.lastPointTs = point.ts
+        }
+        if self.recentIntervals.count > Self.intervalSampleCount {
+            self.recentIntervals.removeFirst(self.recentIntervals.count - Self.intervalSampleCount)
+        }
+        self.updateTypicalIntervalLocked()
+    }
+
     public func addValue(_ value: Double) {
         self.addValue(DoubleValue(value))
+    }
+
+    /// Breaks the line, for a sample that has no value (a failed measurement).
+    public func addGap() {
+        self.write {
+            let n = self.points.count
+            guard n > 0 else { return }
+            self.points[self.head] = nil
+            self.head = (self.head + 1) % n
+            self.lastPointTs = nil
+        }
+        self.displayIfVisible()
+    }
+
+    public func clear() {
+        self.write {
+            self.points = Array(repeating: nil, count: self.points.count)
+            self.head = 0
+            self.rebuildIntervalStatsLocked()
+        }
+        self.onMain { [weak self] in
+            self?.layer?.removeAnimation(forKey: "slide")
+            self?.displayIfVisible()
+        }
     }
     
     public func reinit(_ num: Int = 60) {
@@ -681,6 +781,7 @@ public class LineChartView: ChartView {
                 self.points = arr
             }
             self.head = 0
+            self.rebuildIntervalStatsLocked()
         }
         self.onMain { [weak self] in
             self?.layer?.removeAnimation(forKey: "slide")
@@ -701,6 +802,7 @@ public class LineChartView: ChartView {
         self.write {
             self.points = newPoints.map { Optional($0) }
             self.head = 0
+            self.rebuildIntervalStatsLocked()
         }
         self.onMain { [weak self] in
             self?.layer?.removeAnimation(forKey: "slide")
@@ -866,6 +968,11 @@ public class NetworkChartView: ChartView {
     public func addValue(upload: Double, download: Double) {
         self.inChart.addValue(DoubleValue(download))
         self.outChart.addValue(DoubleValue(upload))
+    }
+    
+    public func clear() {
+        self.inChart.clear()
+        self.outChart.clear()
     }
     
     public func reinit(_ num: Int = 60) {
@@ -1719,5 +1826,332 @@ public class BarChartView: ChartView {
     public func setValues(_ values: [ColorValue]) {
         self.write { self.values = sanitized(values) }
         self.fadeOrDisplay()
+    }
+}
+
+/// A centered stack of values over a rolling time window.
+public struct Streamgraph {
+    private var duration: TimeInterval
+
+    private struct Sample {
+        let time: TimeInterval
+        let values: [Double?]
+        let colorValues: [Double?]?
+
+        var total: Double { self.values.reduce(0) { $0 + ($1 ?? 0) } }
+
+        func colorValue(at index: Int) -> Double? {
+            let values = self.colorValues ?? self.values
+            return values.indices.contains(index) ? values[index] : nil
+        }
+    }
+
+    private struct BandBounds {
+        let lower: CGPoint
+        let upper: CGPoint
+    }
+
+    private var samples: [Sample] = []
+
+    public var latest: [Double?] { self.samples.last?.values ?? [] }
+    public var peak: Double { self.samples.map(\.total).max() ?? 0 }
+
+    public init(duration: TimeInterval = 10) {
+        self.duration = max(1, duration)
+    }
+
+    public mutating func setDuration(_ duration: TimeInterval) {
+        self.duration = max(1, duration)
+        if let latest = self.samples.last {
+            self.trim(at: latest.time)
+        }
+    }
+
+    /// Color values can supply a separate metric from the one used for band height.
+    public mutating func record(_ values: [Double?], at time: TimeInterval, colorValues: [Double?]? = nil) {
+        if let last = self.samples.last {
+            guard time >= last.time else { return }
+            if time - last.time > max(2, self.duration) {
+                self.clear()
+            }
+        }
+        self.samples.append(Sample(time: time, values: values, colorValues: colorValues))
+        self.trim(at: time)
+    }
+
+    private mutating func trim(at time: TimeInterval) {
+        let cutoff = time - self.duration
+        if let firstInside = self.samples.firstIndex(where: { $0.time >= cutoff }), firstInside > 1 {
+            self.samples.removeFirst(firstInside - 1)
+        }
+    }
+
+    public mutating func clear() {
+        self.samples.removeAll()
+    }
+
+    /// The band edges, in quarter device pixels, when the graph fills its window and every sample
+    /// rounds to the same edges. The picture then stays the same as time passes, so a redraw can
+    /// wait until this changes. Nil while the shape changes over time.
+    public func steadyShape(height: CGFloat, maximum: Double, scale: CGFloat) -> [Int]? {
+        guard let first = self.samples.first, let latest = self.samples.last,
+              first.time <= latest.time - self.duration, maximum.isFinite, maximum > 0 else { return nil }
+        let quartersPerUnit = Double(height * scale * 4) / maximum
+        func edges(_ sample: Sample) -> [Int]? {
+            var edge = -sample.total * quartersPerUnit / 2
+            guard edge.isFinite else { return nil }
+            var result = [Int(edge.rounded())]
+            for value in sample.values {
+                guard let value, value.isFinite else {
+                    result.append(Int.min)
+                    continue
+                }
+                edge += value * quartersPerUnit
+                result.append(Int(edge.rounded()))
+            }
+            return result
+        }
+        guard let shape = edges(latest) else { return nil }
+        return self.samples.allSatisfy({ edges($0) == shape }) ? shape : nil
+    }
+
+    /// How strongly a band shows its utilization, from faint when idle to full color.
+    public static func utilizationStrength(_ utilization: Double) -> CGFloat {
+        let fraction = CGFloat(min(1, max(0, utilization.isFinite ? utilization : 0)))
+        return 0.18 + 0.82 * fraction
+    }
+
+    public static func utilizationColor(_ utilization: Double, basedOn color: NSColor,
+                                        background: NSColor? = .windowBackgroundColor) -> NSColor {
+        let strength = Self.utilizationStrength(utilization)
+        if let background {
+            return background.blended(withFraction: strength, of: color) ?? color
+        }
+        return color.withAlphaComponent(color.alphaComponent * strength)
+    }
+
+    /// `valueColor` colors each segment of a band by its color value. `valueOpacity` only fades the
+    /// band's color by it, which draws without creating a color per segment.
+    public func draw(in plot: NSRect, colors: [NSColor], maximum: Double, newestOnLeft: Bool = false, separatesBands: Bool = false,
+                     cursor: CGPoint? = nil, valueColor: ((Int, Double, NSColor) -> NSColor)? = nil,
+                     valueOpacity: ((Int, Double) -> CGFloat)? = nil,
+                     tooltip: ((Int, TimeInterval, Double) -> (String, String))? = nil) {
+        guard let context = NSGraphicsContext.current?.cgContext, !plot.isEmpty,
+              let latest = self.samples.last, maximum.isFinite, maximum > 0 else { return }
+
+        let cutoff = latest.time - self.duration
+        let pointsPerUnit = plot.height / maximum
+        let samples = self.samples.count == 1
+            ? [Sample(time: latest.time - 1, values: latest.values, colorValues: latest.colorValues), latest]
+            : self.samples
+
+        func xPosition(_ time: TimeInterval) -> CGFloat {
+            let progress = (time - cutoff) / self.duration
+            return plot.minX + (newestOnLeft ? 1 - progress : progress) * plot.width
+        }
+
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.clip(to: plot)
+
+        context.setStrokeColor(NSColor.tertiaryLabelColor.cgColor)
+        context.setLineWidth(0.5)
+        context.move(to: CGPoint(x: xPosition(samples[0].time), y: plot.midY))
+        context.addLine(to: CGPoint(x: xPosition(latest.time), y: plot.midY))
+        context.strokePath()
+
+        let columns = samples.map { sample in
+            let x = xPosition(sample.time)
+            // Center the stack while keeping each band proportional to its value.
+            var y = plot.midY - sample.total * pointsPerUnit / 2
+            return sample.values.map { value -> BandBounds? in
+                guard let value else { return nil }
+                let lower = CGPoint(x: x, y: y)
+                y += value * pointsPerUnit
+                return BandBounds(lower: lower, upper: CGPoint(x: x, y: y))
+            }
+        }
+
+        // Only hit testing needs each band's outline as a path.
+        let hoverPoint = cursor.flatMap { plot.contains($0) ? $0 : nil }
+        let paths = hoverPoint == nil ? [] : colors.indices.map { index -> CGPath in
+            let path = CGMutablePath()
+            for (previous, next) in zip(columns, columns.dropFirst()) {
+                guard previous.indices.contains(index), next.indices.contains(index),
+                      let start = previous[index], let end = next[index] else { continue }
+                Self.addBand(to: path, from: start, to: end)
+            }
+            return path
+        }
+        let hoveredBand = hoverPoint.flatMap { point in paths.indices.reversed().first { paths[$0].contains(point) } }
+
+        let segmented = valueColor != nil || valueOpacity != nil
+        for (index, color) in colors.enumerated() {
+            let bandAlpha: CGFloat = hoveredBand == nil || hoveredBand == index ? 1 : 0.35
+            context.setAlpha(bandAlpha)
+            context.setFillColor(color.cgColor)
+            for (sampleIndex, pair) in zip(columns, columns.dropFirst()).enumerated() {
+                let (previous, next) = pair
+                guard previous.indices.contains(index), next.indices.contains(index),
+                      let start = previous[index], let end = next[index] else { continue }
+                Self.addBand(to: context, from: start, to: end)
+                guard segmented else { continue }
+
+                var value: Double? = nil
+                if let startValue = samples[sampleIndex].colorValue(at: index),
+                   let endValue = samples[sampleIndex + 1].colorValue(at: index) {
+                    value = (startValue + endValue) / 2
+                }
+                if let valueOpacity {
+                    context.setAlpha(bandAlpha * (value.map { valueOpacity(index, $0) } ?? 1))
+                } else if let valueColor {
+                    context.setFillColor((value.map { valueColor(index, $0, color) } ?? color).cgColor)
+                }
+                context.fillPath()
+            }
+            // Without per-segment colors the whole band fills at once.
+            if !context.isPathEmpty {
+                context.fillPath()
+            }
+        }
+        context.setAlpha(1)
+
+        if separatesBands {
+            let dividers = CGMutablePath()
+            for (previous, next) in zip(columns, columns.dropFirst()) {
+                for (start, end) in zip(previous, next) {
+                    guard let start, let end,
+                          start.upper.y > start.lower.y || end.upper.y > end.lower.y else { continue }
+                    dividers.move(to: start.upper)
+                    Self.addCurve(to: dividers, from: start.upper, to: end.upper)
+                }
+            }
+            context.setStrokeColor(NSColor.windowBackgroundColor.withAlphaComponent(0.7).cgColor)
+            context.setLineWidth(0.75)
+            context.addPath(dividers)
+            context.strokePath()
+        }
+
+        if let cursor, plot.contains(cursor) {
+            context.setStrokeColor(NSColor.secondaryLabelColor.withAlphaComponent(0.8).cgColor)
+            context.setLineWidth(0.75)
+            context.move(to: CGPoint(x: cursor.x, y: plot.minY))
+            context.addLine(to: CGPoint(x: cursor.x, y: plot.maxY))
+            context.strokePath()
+        }
+
+        if let cursor, let band = hoveredBand, let tooltip {
+            let progress = (cursor.x - plot.minX) / plot.width
+            let time = cutoff + (newestOnLeft ? 1 - progress : progress) * self.duration
+            let sample = self.samples.lazy
+                .filter { $0.time >= cutoff && $0.values.indices.contains(band) && $0.values[band] != nil }
+                .min { abs($0.time - time) < abs($1.time - time) }
+            if let sample, let value = sample.values[band] {
+                let (title, detail) = tooltip(band, latest.time - sample.time, value)
+                drawToolTip(plot, cursor, value: title, subtitle: detail)
+            }
+        }
+    }
+
+    private static func addBand(to path: CGMutablePath, from start: BandBounds, to end: BandBounds) {
+        path.move(to: start.upper)
+        Self.addCurve(to: path, from: start.upper, to: end.upper)
+        path.addLine(to: end.lower)
+        Self.addCurve(to: path, from: end.lower, to: start.lower)
+        path.closeSubpath()
+    }
+
+    /// The same outline as `addBand(to:from:to:)`, added straight to the context's current path.
+    private static func addBand(to context: CGContext, from start: BandBounds, to end: BandBounds) {
+        context.move(to: start.upper)
+        var midX = (start.upper.x + end.upper.x) / 2
+        context.addCurve(to: end.upper, control1: CGPoint(x: midX, y: start.upper.y), control2: CGPoint(x: midX, y: end.upper.y))
+        context.addLine(to: end.lower)
+        midX = (end.lower.x + start.lower.x) / 2
+        context.addCurve(to: start.lower, control1: CGPoint(x: midX, y: end.lower.y), control2: CGPoint(x: midX, y: start.lower.y))
+        context.closePath()
+    }
+
+    private static func addCurve(to path: CGMutablePath, from start: CGPoint, to end: CGPoint) {
+        let midX = (start.x + end.x) / 2
+        path.addCurve(
+            to: end,
+            control1: CGPoint(x: midX, y: start.y),
+            control2: CGPoint(x: midX, y: end.y)
+        )
+    }
+}
+
+public final class MemoryStreamgraphWidget: WidgetWrapper {
+    private var graph = Streamgraph()
+    private var colors: [NSColor] = []
+    private var totalMemory: Double = 0
+    /// The steady shape last drawn, nil after drawing a moving one.
+    private var drawnShape: [Int]? = nil
+
+    private var plot: NSRect { self.bounds.insetBy(dx: 2, dy: 1) }
+
+    public init(preview: Bool = false) {
+        super.init(.streamgraph, title: "RAM", frame: NSRect(
+            x: Constants.Widget.margin.x,
+            y: Constants.Widget.margin.y,
+            width: 62,
+            height: Constants.Widget.height - 2 * Constants.Widget.margin.y
+        ))
+
+        if preview {
+            self.totalMemory = 16
+            self.colors = [.systemBlue, .systemOrange, .systemPink, .lightGray]
+            for second in 0...10 {
+                let elapsed = Double(second)
+                let app = 4 + sin(elapsed) * 1.5 + elapsed / 4
+                let wired = 2.0
+                let compressed = 1 + elapsed / 10
+                let free = self.totalMemory - app - wired - compressed
+                self.graph.record([app, wired, compressed, free], at: elapsed)
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public func setValues(_ usedValues: [ColorValue], free: ColorValue, total: Double) {
+        guard total.isFinite, total > 0 else { return }
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let values = usedValues + [free]
+            let used = usedValues.reduce(0) { sum, value in
+                sum + (value.value.isFinite ? max(0, value.value) : 0)
+            }
+            let colors = values.map { $0.color ?? .controlAccentColor }
+            let unchangedStyle = total == self.totalMemory && colors == self.colors
+            self.totalMemory = total
+            self.colors = colors
+            self.graph.record(values.map { $0.value.isFinite ? max(0, $0.value) : nil }, at: timestamp)
+            let fraction = min(1, used / total)
+            let percentage = NumberFormatter.localizedString(from: NSNumber(value: fraction), number: .percent)
+            let label = "\(localizedString("RAM"))  \(percentage)"
+            if label != self.toolTip {
+                self.toolTip = label
+                self.setAccessibilityLabel(label)
+            }
+            // Memory use is often flat for many seconds. Then scrolling the graph changes nothing
+            // visible, so neither the menu bar nor its snapshots are redrawn.
+            let scale = self.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            let shape = self.graph.steadyShape(height: self.plot.height, maximum: total, scale: scale)
+            guard shape == nil || shape != self.drawnShape || !unchangedStyle else { return }
+            self.drawnShape = shape
+            self.contentDidChange()
+        }
+    }
+
+    public override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        self.drawingCache.draw(self) {
+            self.graph.draw(in: self.plot, colors: self.colors, maximum: self.totalMemory, newestOnLeft: true)
+        }
     }
 }

@@ -170,6 +170,36 @@ public class Network: Module {
         self.userDefaults?.bool(forKey: "systemWidgetsUpdates_state") ?? false
     }
     
+    public override func readerDemandDidChange() {
+        // Nothing on this Mac's screen counts while nobody can see it.
+        let seen = ScreenPresence.isSeen
+        let text = self.textValue
+        let textWidget = seen && self.menuBar.activeWidgets.contains { $0.item is TextWidget }
+        let textShowsDetails = textWidget && (text.contains("$interface") || text.contains("$wifi"))
+        let onScreen = seen && (self.isPopupVisible || self.isSettingsVisible || Module.portalsVisible)
+        self.usageReader?.detailsWatched = onScreen || textShowsDetails
+
+        let textShowsPublicIP = textWidget && ["$addr.public", "$addr.countryCode", "$addr.flag"].contains { text.contains($0) }
+        self.usageReader?.publicIPWatched = onScreen || textShowsPublicIP || self.notificationsView.watchesPublicIP
+            || SystemStats.shared.wantsMetrics(module: self.config.name)
+            || (seen && self.systemWidgetsUpdatesState)
+    }
+
+    private var connectivityNeededWhileHidden: Bool {
+        if self.popupView.connectivityHistory.needsDataWhileHidden { return true }
+        if Store.shared.bool(key: "\(self.config.name)_notifications_connection_state", defaultValue: false) { return true }
+        guard ScreenPresence.isSeen else { return false }
+        let text = self.textValue
+        return self.menuBar.widgets.contains { widget in
+            guard widget.isActive else { return false }
+            switch widget.item {
+            case is DotWidget: return true
+            case is TextWidget: return text.contains("$icmp")
+            default: return false
+            }
+        }
+    }
+    
     public init() {
         self.settingsView = Settings(.network)
         self.popupView = Popup(.network)
@@ -199,8 +229,13 @@ public class Network: Module {
                 self?.previewView.processCallback(list)
             }
         }
-        self.connectivityReader = ConnectivityReader(.network) { [weak self] value in
+        self.connectivityReader = ConnectivityReader(.network, popup: true, preview: true) { [weak self] value in
             self?.connectivityCallback(value)
+        }
+        // Pinging runs only while its result is seen: the popup, the settings page, the dot widget,
+        // a text widget showing $icmp, connection notifications, or background latency history.
+        self.connectivityReader?.demand = { [weak self] in
+            self?.connectivityNeededWhileHidden ?? false
         }
         
         self.settingsView.callbackWhenUpdateNumberOfProcesses = { [weak self] in
@@ -213,8 +248,7 @@ public class Network: Module {
         }
         
         self.settingsView.callback = { [weak self] in
-            self?.usageReader?.getDetails()
-            self?.usageReader?.read()
+            self?.usageReader?.refreshDetails()
         }
         self.settingsView.usageResetCallback = { [weak self] in
             self?.setUsageReset()

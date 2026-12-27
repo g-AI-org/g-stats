@@ -40,6 +40,106 @@ private func maxANEPower(for platform: Platform?) -> Double {
     }
 }
 
+private func deviceUtilization(in stats: [String: Any]) -> Double? {
+    let percent = stats["Device Utilization %"] as? Int ?? stats["GPU Activity(%)"] as? Int
+    return percent.map { Double(min(100, max(0, $0))) / 100 }
+}
+
+/// The IOAccelerator services, matched once and re-matched when one disappears or every 30 seconds.
+///
+/// Each read copies only the properties it needs. Matching the services and copying every property of
+/// an accelerator on each tick was most of the GPU reader's cost.
+internal final class Accelerators {
+    /// Owns its service handle, so a reader still holding the entry can use it after a re-match.
+    final class Entry {
+        let service: io_registry_entry_t
+        let IOClass: String
+        let PCIMatch: String
+        let removable: Bool
+
+        init(service: io_registry_entry_t, IOClass: String, PCIMatch: String, removable: Bool) {
+            self.service = service
+            self.IOClass = IOClass
+            self.PCIMatch = PCIMatch
+            self.removable = removable
+        }
+
+        deinit {
+            IOObjectRelease(self.service)
+        }
+    }
+
+    static let shared = Accelerators()
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+    private var matchedAt: TimeInterval = -.infinity
+
+    private init() {}
+
+    /// The current accelerators. A failed property read on a listed service calls `invalidate()`.
+    func list() -> [Entry] {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if self.entries.isEmpty || now - self.matchedAt >= 30 {
+            self.rematchLocked()
+            self.matchedAt = now
+        }
+        return self.entries
+    }
+
+    func invalidate() {
+        self.lock.lock()
+        self.matchedAt = -.infinity
+        self.lock.unlock()
+    }
+
+    static func property(_ entry: Entry, _ key: String) -> Any? {
+        IORegistryEntryCreateCFProperty(entry.service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+    }
+
+    private func rematchLocked() {
+        self.entries = []
+        var iterator = io_iterator_t()
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOAcceleratorClassName), &iterator) == kIOReturnSuccess else { return }
+        defer { IOObjectRelease(iterator) }
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            func string(_ key: String) -> String? {
+                IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+            }
+            if let ioClass = string("IOClass") {
+                let removable = (IORegistryEntryCreateCFProperty(service, "Removable" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? NSNumber)?.boolValue ?? false
+                self.entries.append(Entry(service: service, IOClass: ioClass,
+                                          PCIMatch: (string("IOPCIMatch") ?? string("IOPCIPrimaryMatch") ?? "").lowercased(),
+                                          removable: removable))
+            } else {
+                IOObjectRelease(service)
+            }
+            service = IOIteratorNext(iterator)
+        }
+    }
+}
+
+public extension GPU {
+    /// Sample the Apple GPU even when the standalone GPU module is disabled.
+    static func integratedUtilization() -> Double? {
+        let accelerators = Accelerators.shared
+        for entry in accelerators.list() where entry.IOClass.lowercased().contains("agx") {
+            guard let stats = Accelerators.property(entry, "PerformanceStatistics") as? [String: Any] else {
+                accelerators.invalidate()
+                continue
+            }
+            if let utilization = deviceUtilization(in: stats) {
+                return utilization
+            }
+        }
+        return nil
+    }
+}
+
 internal class InfoReader: Reader<GPUs> {
     private var gpus: GPUs = GPUs()
     private var displays: [gpu_s] = []
@@ -100,27 +200,25 @@ internal class InfoReader: Reader<GPUs> {
     }
     
     public override func read() {
-        guard let accelerators = fetchIOService(kIOAcceleratorClassName) else {
+        let accelerators = Accelerators.shared.list()
+        guard !accelerators.isEmpty else {
             return
         }
         var devices = self.devices
-        
+
         for (index, accelerator) in accelerators.enumerated() {
-            guard let IOClass = accelerator.object(forKey: "IOClass") as? String else {
-                error("IOClass not found", log: self.log)
-                continue
-            }
-            
-            guard let stats = accelerator["PerformanceStatistics"] as? [String: Any] else {
+            let IOClass = accelerator.IOClass
+            guard let stats = Accelerators.property(accelerator, "PerformanceStatistics") as? [String: Any] else {
                 error("PerformanceStatistics not found", log: self.log)
+                Accelerators.shared.invalidate()
                 continue
             }
-            
+
             var id: String = ""
             var vendor: String? = nil
             var model: String = ""
-            let accMatch = (accelerator["IOPCIMatch"] as? String ?? accelerator["IOPCIPrimaryMatch"] as? String ?? "").lowercased()
-            
+            let accMatch = accelerator.PCIMatch
+
             for (i, device) in devices.enumerated() {
                 if accMatch.range(of: device.pci) != nil && !device.used {
                     model = device.model
@@ -135,7 +233,7 @@ internal class InfoReader: Reader<GPUs> {
             var predictModel = ""
             var type: GPU_types = .unknown
             
-            let utilization: Int? = stats["Device Utilization %"] as? Int ?? stats["GPU Activity(%)"] as? Int ?? nil
+            let utilization = deviceUtilization(in: stats)
             let renderUtilization: Int? = stats["Renderer Utilization %"] as? Int ?? nil
             let tilerUtilization: Int? = stats["Tiler Utilization %"] as? Int ?? nil
             let memory = stats["In use system memory"] as? Int ?? nil
@@ -162,7 +260,7 @@ internal class InfoReader: Reader<GPUs> {
                 type = .unknown
             }
             
-            if type == .discrete, (accelerator["Removable"] as? NSNumber)?.boolValue == true {
+            if type == .discrete, accelerator.removable {
                 type = .external
             }
             
@@ -185,15 +283,12 @@ internal class InfoReader: Reader<GPUs> {
                 return
             }
             
-            if let agcInfo = accelerator["AGCInfo"] as? [String: Int], let state = agcInfo["poweredOffByAGC"] {
+            if let agcInfo = Accelerators.property(accelerator, "AGCInfo") as? [String: Int], let state = agcInfo["poweredOffByAGC"] {
                 self.gpus.list[idx].state = state == 0
             }
             
-            if var value = utilization {
-                if value > 100 {
-                    value = 100
-                }
-                self.gpus.list[idx].utilization = Double(value)/100
+            if let utilization {
+                self.gpus.list[idx].utilization = utilization
             }
             if var value = renderUtilization {
                 if value > 100 {
@@ -288,11 +383,21 @@ internal class InfoReader: Reader<GPUs> {
     
     private func setupANE() {
         guard let channel = IOReportCopyChannelsInGroup("Energy Model" as CFString, nil, 0, 0, 0)?.takeRetainedValue() else { return }
-        
+
         let size = CFDictionaryGetCount(channel)
         guard let mutable = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, size, channel),
-              let dict = mutable as? [String: Any], dict["IOReportChannels"] != nil else { return }
-        
+              let dict = mutable as? [String: Any], let all = dict["IOReportChannels"] as? NSArray else { return }
+        // Subscribe to the ANE channels only; sampling the whole group costs several times more.
+        let ane = NSMutableArray()
+        for item in all {
+            let channel = item as CFTypeRef as! CFDictionary
+            if let name = IOReportChannelGetChannelName(channel)?.takeUnretainedValue() as String?, name.starts(with: "ANE") {
+                ane.add(item)
+            }
+        }
+        guard ane.count > 0 else { return }
+        CFDictionarySetValue(mutable, Unmanaged.passUnretained("IOReportChannels" as CFString).toOpaque(), Unmanaged.passUnretained(ane).toOpaque())
+
         self.aneChannels = mutable
         var sub: Unmanaged<CFMutableDictionary>?
         self.aneSubscription = IOReportCreateSubscription(nil, mutable, &sub, 0, nil)

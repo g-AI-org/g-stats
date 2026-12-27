@@ -12,17 +12,37 @@
 import Cocoa
 
 public final class PopupCache<T> {
-    public var value: T?
-    public var initialized: Bool = false
+    private let lock = NSLock()
+    private var _value: T?
+    private var _initialized: Bool = false
+    
+    public var value: T? {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        return self._value
+    }
+    public var initialized: Bool {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        return self._initialized
+    }
     
     public init() {}
     
     public func apply(_ value: T, visible: Bool, render: (T) -> Void) {
-        self.value = value
-        if visible || !self.initialized {
+        if self.store(value, visible: visible) {
             render(value)
-            self.initialized = true
         }
+    }
+    
+    /// Keeps the latest value and reports whether it should be drawn now.
+    fileprivate func store(_ value: T, visible: Bool) -> Bool {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        self._value = value
+        let render = visible || !self._initialized
+        self._initialized = true
+        return render
     }
     
     public func replay(render: (T) -> Void) {
@@ -46,6 +66,20 @@ open class PopupWrapper: NSStackView, Popup_p {
     public var keyboardShortcut: [UInt16] = []
     open var sizeCallback: ((NSSize) -> Void)? = nil
     
+    private let shownLock = NSLock()
+    private var shownState: Bool = false
+    /// Whether the popup is on screen. Safe to read from reader threads.
+    public var isShown: Bool {
+        self.shownLock.lock()
+        defer { self.shownLock.unlock() }
+        return self.shownState
+    }
+    fileprivate func setShown(_ value: Bool) {
+        self.shownLock.lock()
+        self.shownState = value
+        self.shownLock.unlock()
+    }
+    
     public init(_ typ: ModuleType, frame: NSRect) {
         self.title = typ.stringValue
         self.keyboardShortcut = Store.shared.array(key: "\(typ.stringValue)_popup_keyboardShortcut", defaultValue: []) as? [UInt16] ?? []
@@ -60,15 +94,25 @@ open class PopupWrapper: NSStackView, Popup_p {
     open func settings() -> NSView? { return nil }
     open func appear() {}
     open func disappear() {}
-    
+
+    /// The popup's history charts, so the module keeps reading for those that record in the
+    /// background while nobody can see the screen.
+    open var historyRecordings: [HistoryRecording] { [] }
+
     open func setKeyboardShortcut(_ binding: [UInt16]) {
         self.keyboardShortcut = binding
         Store.shared.set(key: "\(self.title)_popup_keyboardShortcut", value: binding)
+        NotificationCenter.default.post(name: .keyboardShortcutsChanged, object: nil)
     }
     
+    /// Draws a value if the popup is visible. A hidden popup only keeps it, without waking the main
+    /// thread, and `appear()` replays the latest one.
     public func apply<T>(_ value: T, to cache: PopupCache<T>, render: @escaping (T) -> Void) {
+        guard cache.store(value, visible: self.isShown) else { return }
         DispatchQueue.main.async {
-            cache.apply(value, visible: self.window?.isVisible ?? false, render: render)
+            if let latest = cache.value {
+                render(latest)
+            }
         }
     }
     
@@ -78,6 +122,8 @@ open class PopupWrapper: NSStackView, Popup_p {
 }
 
 public class PopupWindow: NSPanel, NSWindowDelegate {
+    public static var makeComputeControls: ((@escaping () -> Void) -> NSView)?
+
     private let viewController: PopupViewController
     internal var locked: Bool = false
     internal var openedBy: widget_t? = nil
@@ -116,6 +162,18 @@ public class PopupWindow: NSPanel, NSWindowDelegate {
         self.delegate = self
     }
     
+    public func setComputeSlider(_ enabled: Bool, page: String) {
+        self.viewController.setComputeSlider(enabled, page: page)
+    }
+
+    public func showComputeContent(_ view: Popup_p?) {
+        self.viewController.showComputeContent(view)
+    }
+
+    public func restoreOwnContent() {
+        self.viewController.restoreOwnContent()
+    }
+
     public func windowWillMove(_ notification: Notification) {
         self.viewController.setCloseButton(true)
         self.locked = true
@@ -178,16 +236,37 @@ internal class PopupViewController: NSViewController {
     fileprivate func setCloseButton(_ state: Bool) {
         self.popup.setCloseButton(state)
     }
+
+    fileprivate func setComputeSlider(_ enabled: Bool, page: String) {
+        self.popup.setComputeSlider(enabled, page: page)
+    }
+
+    fileprivate func showComputeContent(_ view: Popup_p?) {
+        self.popup.showComputeContent(view)
+    }
+
+    fileprivate func restoreOwnContent() {
+        self.popup.restoreOwnContent()
+    }
 }
 
 internal class PopupView: NSView {
     private var view: Popup_p? = nil
+    private var originalView: Popup_p? = nil
     
     private var foreground: NSVisualEffectView
     private var background: NSView
     
     private let header: HeaderView
     private let body: NSScrollView
+    private var computeNavigation: NSStackView?
+    private var computePages: NSSegmentedControl?
+    private var computePage: String?
+    private var computeNavigationHeight: CGFloat {
+        guard let navigation = self.computeNavigation, !navigation.isHidden else { return 0 }
+        return navigation.fittingSize.height
+    }
+    private var headerHeight: CGFloat { Constants.Popup.headerHeight + self.computeNavigationHeight }
     
     override var intrinsicContentSize: CGSize {
         return CGSize(width: self.frame.width, height: self.frame.height)
@@ -247,12 +326,90 @@ internal class PopupView: NSView {
     }
     
     fileprivate func setView(_ view: Popup_p?) {
+        self.originalView = view
+        self.applyContent(view, appear: false)
+    }
+
+    fileprivate func setComputeSlider(_ enabled: Bool, page: String) {
+        let wasEnabled = self.computePage != nil
+        self.computePage = enabled ? page : nil
+        self.header.setComputePage(self.computePage)
+        if enabled {
+            if self.computeNavigation == nil {
+                self.makeComputeNavigation()
+            }
+            self.computeNavigation?.isHidden = false
+            self.computePages?.selectedSegment = page == "GPU" ? 1 : 0
+        } else {
+            self.computeNavigation?.isHidden = true
+        }
+        if wasEnabled != enabled { self.resizeForCurrentContent() }
+    }
+
+    private func makeComputeNavigation() {
+        let pages = NSSegmentedControl(labels: [localizedString("CPU"), localizedString("GPU")],
+                                       trackingMode: .selectOne, target: self, action: #selector(self.changeComputePage(_:)))
+        pages.segmentStyle = .capsule
+        pages.setWidth(72, forSegment: 0)
+        pages.setWidth(72, forSegment: 1)
+        pages.setAccessibilityLabel(localizedString("CPU/GPU selector"))
+
+        let navigation = NSStackView()
+        navigation.orientation = .vertical
+        navigation.alignment = .centerX
+        navigation.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: Constants.Popup.margins, right: 0)
+        navigation.spacing = 8
+        if let controls = PopupWindow.makeComputeControls?({ [weak self] in self?.resizeForCurrentContent() }) {
+            navigation.addArrangedSubview(controls)
+        }
+        navigation.addArrangedSubview(pages)
+        self.computePages = pages
+        self.computeNavigation = navigation
+        self.addSubview(navigation)
+    }
+
+    @objc private func changeComputePage(_ sender: NSSegmentedControl) {
+        guard sender.selectedSegment >= 0 else { return }
+        let page = sender.selectedSegment == 1 ? "GPU" : "CPU"
+        guard page != self.computePage, let view = Module.computeContent?(page) else { return }
+        self.computePage = page
+        self.header.setComputePage(page)
+        Store.shared.set(key: "Compute_popupPage", value: page)
+        self.showComputeContent(view)
+        NotificationCenter.default.post(name: .computePopupPage, object: nil, userInfo: ["module": page])
+    }
+
+    private func resizeForCurrentContent() {
+        guard let view = self.view else { return }
+        let top = self.window?.isVisible == true ? self.window?.frame.maxY : nil
+        self.recalculateHeight(view.frame.size)
+        if let top, let window = self.window {
+            window.setFrameOrigin(NSPoint(x: window.frame.minX, y: top - window.frame.height))
+        }
+    }
+
+    fileprivate func showComputeContent(_ view: Popup_p?) {
+        self.applyContent(view, appear: true)
+    }
+
+    fileprivate func restoreOwnContent() {
+        guard let originalView = self.originalView,
+              self.view !== originalView || originalView.superview !== self.body.contentView else { return }
+        self.applyContent(originalView, appear: false)
+    }
+
+    private func applyContent(_ view: Popup_p?, appear: Bool) {
+        let previous = self.view
+        if appear, let previous, previous !== view {
+            (previous as? PopupWrapper)?.setShown(false)
+            previous.disappear()
+        }
         self.view = view
         
         var isScrollVisible: Bool = false
         var size: NSSize = NSSize(
             width: (view?.frame.width ?? Constants.Popup.width) + (Constants.Popup.margins*2),
-            height: (view?.frame.height ?? 0) + Constants.Popup.headerHeight + (Constants.Popup.margins*2)
+            height: (view?.frame.height ?? 0) + self.headerHeight + (Constants.Popup.margins*2)
         )
         
         self.windowHeight = NSScreen.main?.visibleFrame.height // for height recalculate when appear/disappear
@@ -269,13 +426,24 @@ internal class PopupView: NSView {
         self.foreground.setFrameSize(size)
         self.background.setFrameSize(size)
         self.resizeBody(size, scrollVisible: isScrollVisible)
-        self.header.setFrameOrigin(NSPoint(x: 0, y: size.height - Constants.Popup.headerHeight))
+        self.layoutHeader(size)
         
         if let view = view {
             self.body.documentView = view
             view.sizeCallback = { [weak self] size in
                 self?.recalculateHeight(size)
             }
+            if appear {
+                (view as? PopupWrapper)?.setShown(true)
+                view.appear()
+            }
+        }
+
+        let keepTop = appear && self.window?.isVisible == true
+        let top = keepTop ? self.window?.frame.maxY : nil
+        self.window?.setContentSize(size)
+        if let top, let window = self.window {
+            window.setFrameOrigin(NSPoint(x: window.frame.origin.x, y: top - window.frame.height))
         }
     }
     
@@ -288,6 +456,7 @@ internal class PopupView: NSView {
     }
     
     internal func appear() {
+        (self.view as? PopupWrapper)?.setShown(true)
         self.view?.appear()
         
         self.display()
@@ -305,14 +474,20 @@ internal class PopupView: NSView {
     }
     internal func disappear() {
         self.header.setCloseButton(false)
+        (self.view as? PopupWrapper)?.setShown(false)
         self.view?.disappear()
+        if self.computePage != nil {
+            self.setComputeSlider(false, page: "CPU")
+            self.restoreOwnContent()
+            NotificationCenter.default.post(name: .computePopupClosed, object: nil)
+        }
     }
     
     private func recalculateHeight(_ size: NSSize) {
         var isScrollVisible: Bool = false
         var windowSize: NSSize = NSSize(
             width: size.width + (Constants.Popup.margins*2),
-            height: size.height + Constants.Popup.headerHeight + (Constants.Popup.margins*2)
+            height: size.height + self.headerHeight + (Constants.Popup.margins*2)
         )
         let h0 = self.containerHeight ?? 0
         
@@ -330,10 +505,7 @@ internal class PopupView: NSView {
         self.foreground.setFrameSize(windowSize)
         self.background.setFrameSize(windowSize)
         self.resizeBody(windowSize, scrollVisible: isScrollVisible)
-        self.header.setFrameOrigin(NSPoint(
-            x: self.header.frame.origin.x,
-            y: self.body.frame.height + (Constants.Popup.margins*2)
-        ))
+        self.layoutHeader(windowSize)
         
         if let documentView = self.body.documentView {
             let diff = h0 - (self.body.documentView?.frame.height ?? 0)
@@ -341,6 +513,14 @@ internal class PopupView: NSView {
                 x: 0,
                 y: self.body.documentVisibleRect.origin.y - (diff < 0 ? diff : 0)
             ))
+        }
+    }
+
+    private func layoutHeader(_ size: NSSize) {
+        self.header.setFrameOrigin(NSPoint(x: 0, y: size.height - Constants.Popup.headerHeight))
+        if let navigation = self.computeNavigation, !navigation.isHidden {
+            let height = self.computeNavigationHeight
+            navigation.frame = NSRect(x: 0, y: self.header.frame.minY - height, width: size.width, height: height)
         }
     }
     
@@ -351,7 +531,7 @@ internal class PopupView: NSView {
             x: Constants.Popup.margins - (isRTL ? offset : 0),
             y: Constants.Popup.margins,
             width: windowSize.width - (Constants.Popup.margins*2) + offset,
-            height: windowSize.height - Constants.Popup.headerHeight - (Constants.Popup.margins*2)
+            height: windowSize.height - self.headerHeight - (Constants.Popup.margins*2)
         )
     }
 }
@@ -359,6 +539,7 @@ internal class PopupView: NSView {
 internal class HeaderView: NSStackView {
     private var titleView: NSTextField? = nil
     private var activityButton: NSButton?
+    private var computePage: String?
     
     private var title: String = ""
     private var isCloseAction: Bool = false
@@ -434,7 +615,12 @@ internal class HeaderView: NSStackView {
     
     fileprivate func setTitle(_ newTitle: String) {
         self.title = newTitle
-        self.titleView?.stringValue = localizedString(newTitle)
+        self.titleView?.stringValue = localizedString(self.computePage == nil ? newTitle : "Compute")
+    }
+
+    fileprivate func setComputePage(_ page: String?) {
+        self.computePage = page
+        self.titleView?.stringValue = localizedString(page == nil ? self.title : "Compute")
     }
     
     private func setupActionButton() {
@@ -483,7 +669,7 @@ internal class HeaderView: NSStackView {
     }
     
     @objc func openSettings() {
-        NotificationCenter.default.post(name: .toggleSettings, object: nil, userInfo: ["module": self.title])
+        NotificationCenter.default.post(name: .toggleSettings, object: nil, userInfo: ["module": self.computePage ?? self.title])
     }
     
     @objc private func closePopup() {

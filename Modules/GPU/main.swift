@@ -143,6 +143,14 @@ public class GPU: Module {
         self.infoReader = InfoReader(.GPU) { [weak self] value in
             self?.infoCallback(value)
         }
+        // While the popup is closed, the GPU is read only for a visible widget, the combined summary,
+        // Stats Remote, desktop widgets, a usage notification, or background history that the Compute
+        // menu bar chart does not already supply. That chart pauses while nobody can see the screen.
+        self.infoReader?.demand = { [weak self] in
+            guard let self else { return false }
+            if self.hasBackgroundConsumers || self.notificationsView.watchesUsage { return true }
+            return self.popupView.history.needsDataWhileHidden && (!Module.computeModeActive || !ScreenPresence.isSeen)
+        }
         #if arch(arm64)
         self.processReader = ProcessReader(.GPU) { [weak self] value in
             self?.popupView.processCallback(value)
@@ -176,6 +184,12 @@ public class GPU: Module {
         self.setReaders([self.infoReader, self.processReader])
     }
     
+    /// Records a utilization sample that the Compute menu bar chart already read. Main thread only.
+    public func recordComputeUtilization(_ utilization: Double, at time: TimeInterval) {
+        guard self.enabled else { return }
+        self.popupView.recordExternalUtilization(utilization, at: time)
+    }
+
     private func infoCallback(_ raw: GPUs?) {
         guard let value = raw, !value.list.isEmpty, self.enabled else {
             self.summaryCallback(nil)
@@ -201,7 +215,7 @@ public class GPU: Module {
         self.notificationsView.usageCallback(utilization)
         self.previewView.loadCallback(selectedGPU)
         
-        self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in
+        self.menuBar.activeWidgets.forEach { (w: SWidget) in
             switch w.item {
             case let widget as Mini:
                 widget.setValue(utilization)

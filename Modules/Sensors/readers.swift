@@ -29,15 +29,28 @@ internal class SensorsReader: Reader<Sensors_List> {
     private var channels: CFMutableDictionary? = nil
     private var subscription: IOReportSubscriptionRef? = nil
     private var powers: (CPU: Double, GPU: Double, ANE: Double, RAM: Double, PCI: Double) = (0.0, 0.0, 0.0, 0.0, 0.0)
-    
+
+    /// What a read covers. `nil` keys read every sensor.
+    private struct Scope {
+        var keys: Set<String>? = nil
+        var IOReport: Bool = true
+        var HID: Bool = true
+    }
+    private let scopeLock = NSLock()
+    private var scope = Scope()
+
+    private static let IOReportKeys: Set<String> = ["CPU Power", "GPU Power", "ANE Power", "RAM Power", "PCI Power"]
+
     init(callback: @escaping (T?) -> Void = {_ in }) {
         self.unknownSensorsState = Store.shared.bool(key: "Sensors_unknown", defaultValue: false)
         super.init(.sensors, callback: callback)
         
         self.channels = self.getChannels()
-        var dict: Unmanaged<CFMutableDictionary>?
-        self.subscription = IOReportCreateSubscription(nil, self.channels, &dict, 0, nil)
-        dict?.release()
+        if self.channels != nil {
+            var dict: Unmanaged<CFMutableDictionary>?
+            self.subscription = IOReportCreateSubscription(nil, self.channels, &dict, 0, nil)
+            dict?.release()
+        }
         
         self.list.sensors = self.sensors()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(self.resetHIDSensors), name: NSWorkspace.didWakeNotification, object: nil)
@@ -46,6 +59,11 @@ internal class SensorsReader: Reader<Sensors_List> {
     deinit {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         AppleSiliconSensorsReset()
+    }
+    
+    public override func setup() {
+        // Matches the default the settings page shows.
+        self.defaultInterval = 3
     }
     
     public override func stop() {
@@ -145,13 +163,60 @@ internal class SensorsReader: Reader<Sensors_List> {
         return results
     }
     
+    /// Limits reads to `keys`, the sensors something shows, plus the sensors they are computed from.
+    /// `nil` reads every sensor. Returns whether the reader now reads more than before.
+    @discardableResult
+    public func setScope(_ keys: Set<String>?) -> Bool {
+        var scope = Scope()
+        if let keys {
+            let sensors = self.list.sensors
+            var expanded = keys
+            let averaged: (SensorGroup) -> [String] = { group in
+                sensors.filter({ $0.group == group && $0.type == .temperature && $0.average }).map(\.key)
+            }
+            if !keys.isDisjoint(with: ["Average CPU", "Hottest CPU"]) {
+                expanded.formUnion(averaged(.CPU))
+                expanded.formUnion(sensors.filter({ $0.key.hasPrefix("pACC MTR Temp") || $0.key.hasPrefix("eACC MTR Temp") }).map(\.key))
+            }
+            if !keys.isDisjoint(with: ["Average GPU", "Hottest GPU"]) {
+                expanded.formUnion(averaged(.GPU))
+                expanded.formUnion(sensors.filter({ $0.key.hasPrefix("GPU MTR Temp") }).map(\.key))
+            }
+            if !keys.isDisjoint(with: ["Average SOC", "Hottest SOC"]) {
+                expanded.formUnion(sensors.filter({ $0.key.hasPrefix("SOC MTR Temp") }).map(\.key))
+            }
+            if keys.contains("Fastest fan") {
+                expanded.formUnion(sensors.filter({ $0.type == .fan && !$0.isComputed }).map(\.key))
+            }
+            // The energy total integrates every reading, so it stays exact whatever is shown.
+            expanded.insert("PSTR")
+
+            scope.keys = expanded
+            scope.IOReport = !expanded.isDisjoint(with: Self.IOReportKeys)
+            scope.HID = sensors.contains(where: { $0.group == .hid && expanded.contains($0.key) })
+        }
+
+        self.scopeLock.lock()
+        let previous = self.scope
+        self.scope = scope
+        self.scopeLock.unlock()
+
+        guard let before = previous.keys else { return false }
+        guard let after = scope.keys else { return true }
+        return !after.isSubset(of: before) || (scope.IOReport && !previous.IOReport) || (scope.HID && !previous.HID)
+    }
+
     public override func read() {
         var sensors = self.list.sensors
-        
+        self.scopeLock.lock()
+        let scope = self.scope
+        self.scopeLock.unlock()
+
         for i in sensors.indices {
             guard sensors[i].group != .hid && !sensors[i].isComputed else { continue }
             if !self.unknownSensorsState && sensors[i].group == .unknown { continue }
-            
+            if let keys = scope.keys, !keys.contains(sensors[i].key) { continue }
+
             var newValue = SMC.shared.getValue(sensors[i].key) ?? 0
             if sensors[i].type == .temperature && sensors[i].group == .CPU &&
                 (newValue < 10 || newValue > 120) { // fix for m2 broken sensors
@@ -165,7 +230,7 @@ internal class SensorsReader: Reader<Sensors_List> {
         let fanSensors = sensors.filter({ $0.type == .fan && !$0.isComputed })
         
         #if arch(arm64)
-        if self.HIDState {
+        if self.HIDState && scope.HID {
             for typ in SensorsReader.HIDtypes {
                 let (page, usage, type) = self.m1Preset(type: typ)
                 AppleSiliconSensors(page, usage, type).forEach { (key, value) in
@@ -195,7 +260,8 @@ internal class SensorsReader: Reader<Sensors_List> {
             }
         }
         
-        if let (cpu, gpu, ane, ram, pci) = self.IOSensors() {
+        // Energy counters: a skipped read just averages the power over a longer span.
+        if scope.IOReport, let (cpu, gpu, ane, ram, pci) = self.IOSensors() {
             if let idx = sensors.firstIndex(where: { $0.key == "CPU Power" }) {
                 sensors[idx].value = cpu
             }
@@ -530,28 +596,25 @@ extension SensorsReader {
 // MARK: - Apple Silicon power sensors
 
 extension SensorsReader {
+    /// Subscribes only the channels `IOSensors` reads; the whole Energy Model group has over 150.
     private func getChannels() -> CFMutableDictionary? {
-        let channelNames: [(String, String?)] = [("Energy Model", nil)]
+        guard let group = IOReportCopyChannelsInGroup("Energy Model" as CFString, nil, 0, 0, 0)?.takeRetainedValue(),
+              let channels = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, CFDictionaryGetCount(group), group),
+              let dict = channels as? [String: Any], let all = dict["IOReportChannels"] as? NSArray else { return nil }
         
-        var channels: [CFDictionary] = []
-        for (gname, sname) in channelNames {
-            let channel = IOReportCopyChannelsInGroup(gname as CFString?, sname as CFString?, 0, 0, 0)
-            guard let channel = channel?.takeRetainedValue() else { continue }
-            channels.append(channel)
+        let used = NSMutableArray()
+        for item in all {
+            let channel = item as CFTypeRef as! CFDictionary
+            guard let name = IOReportChannelGetChannelName(channel)?.takeUnretainedValue() as String? else { continue }
+            if name.hasSuffix("CPU Energy") || name.hasSuffix("GPU Energy") || name.starts(with: "ANE")
+                || name.starts(with: "DRAM") || (name.starts(with: "PCI") && name.hasSuffix("Energy")) {
+                used.add(item)
+            }
         }
+        guard used.count > 0 else { return nil }
+        CFDictionarySetValue(channels, Unmanaged.passUnretained("IOReportChannels" as CFString).toOpaque(), Unmanaged.passUnretained(used).toOpaque())
         
-        guard let chan = channels.first else { return nil }
-        for i in 1..<channels.count {
-            IOReportMergeChannels(chan, channels[i], nil)
-        }
-        
-        let size = CFDictionaryGetCount(chan)
-        guard let channel = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, size, chan),
-              let chan = channel as? [String: Any], chan["IOReportChannels"] != nil else {
-            return nil
-        }
-        
-        return channel
+        return channels
     }
     
     private func initIOSensors() -> [Sensor] {
@@ -571,7 +634,8 @@ extension SensorsReader {
     }
 
     private func IOSensors() -> (Double, Double, Double, Double, Double)? {
-        guard let reportSample = IOReportCreateSamples(self.subscription, self.channels, nil)?.takeRetainedValue(),
+        guard self.subscription != nil, self.channels != nil,
+              let reportSample = IOReportCreateSamples(self.subscription, self.channels, nil)?.takeRetainedValue(),
               let dict = reportSample as? [String: Any],
               let channelsList = dict["IOReportChannels"] as? NSArray else {
             return nil

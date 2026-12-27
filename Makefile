@@ -6,10 +6,19 @@ APP_PATH = "$(BUILD_PATH)/$(APP).app"
 ZIP_PATH = "$(BUILD_PATH)/$(APP).zip"
 WIDGET_PATH = "$(BUILD_PATH)/$(APP).app/Contents/PlugIns/WidgetsExtension.appex"
 
-.SILENT: archive notarize sign verify prepare-dmg prepare-dSYM clean next-version check history disk smc leveldb
-.PHONY: build archive notarize sign verify prepare-dmg prepare-dSYM clean next-version check history open smc leveldb test-smc
+.SILENT: archive notarize sign verify prepare-dmg prepare-dSYM clean next-version check history disk smc leveldb hil install-local
+.PHONY: build archive notarize sign verify prepare-dmg prepare-dSYM clean next-version check history open smc leveldb test-smc hil hil-status install-local
 
 build: test-smc clean next-version archive notarize sign verify prepare-dmg prepare-dSYM open
+
+hil:
+	./Kit/scripts/hil-test.sh
+
+hil-status:
+	@./Kit/scripts/hil-test.sh --status
+
+install-local:
+	./Kit/scripts/hil-test.sh --install
 
 # --- MAIN WORLFLOW FUNCTIONS --- #
 

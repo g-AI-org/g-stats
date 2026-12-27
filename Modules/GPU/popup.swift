@@ -14,8 +14,15 @@ import Kit
 
 internal class Popup: PopupWrapper {
     private let dashboardHeight: CGFloat = 90
-    private let chartHeight: CGFloat = 90 + Constants.Popup.separatorHeight
-    private let detailsHeight: CGFloat = (22*4) + Constants.Popup.separatorHeight
+    private var chartHeight: CGFloat { (self.history.isShown ? 90 : 0) + Constants.Popup.separatorHeight }
+    private let detailsHeight: CGFloat = (22*6) + Constants.Popup.separatorHeight
+
+    public private(set) lazy var history = HistoryRecording(module: self.title, key: "usage")
+    override var historyRecordings: [HistoryRecording] { [self.history] }
+    private var chartContainer: NSView? = nil
+    private var chartSection: NSStackView? = nil
+    /// When the Compute menu bar chart last supplied a utilization sample for the history.
+    private var externalSampleAt: TimeInterval = -.infinity
     
     private let loadCache = PopupCache<GPU_Info>()
     private let processesCache = PopupCache<[TopProcess]>()
@@ -37,13 +44,17 @@ internal class Popup: PopupWrapper {
     private var aneCircle: PieChartView? = nil
     private var memoryCircle: PieChartView? = nil
     
-    private var chart: LineChartView? = nil
+    private var historyChart: GPUUsageHistoryView?
+    private var stockChart: LineChartView?
+    private var activeHistoryStyle: Bool?
     private var lineChartHistory: Int = 180
     private var lineChartScale: Scale = .none
     private var lineChartFixedScale: Double = 1
     private var memoryLimit: Double = 0
     
     private var utilizationField: NSTextField? = nil
+    private var renderUtilizationField: NSTextField? = nil
+    private var tilerUtilizationField: NSTextField? = nil
     private var aneField: NSTextField? = nil
     private var memoryField: NSTextField? = nil
     private var fpsField: NSTextField? = nil
@@ -68,7 +79,8 @@ internal class Popup: PopupWrapper {
     }
     
     public override func updateLayer() {
-        self.chart?.display()
+        self.historyChart?.needsDisplay = true
+        self.stockChart?.display()
     }
     
     public override func appear() {
@@ -119,22 +131,63 @@ internal class Popup: PopupWrapper {
     }
     
     private func initChart() -> NSView  {
-        let view: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: self.chartHeight))
-        view.heightAnchor.constraint(equalToConstant: 90 + Constants.Popup.separatorHeight).isActive = true
-        let separator = separatorView(localizedString("Usage history"), origin: NSPoint(x: 0, y: self.chartHeight-Constants.Popup.separatorHeight), width: self.frame.width)
-        let container: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: separator.frame.origin.y))
+        let view = NSStackView()
+        view.orientation = .vertical
+        view.spacing = 0
+        view.addArrangedSubview(HistoryHeader(title: localizedString("Usage history"), history: self.history) { [weak self] _ in
+            self?.historyChanged()
+        })
+        self.chartSection = view
+
+        let container: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 90))
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.heightAnchor.constraint(equalToConstant: 90).isActive = true
+        container.widthAnchor.constraint(equalToConstant: self.frame.width).isActive = true
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.lightGray.withAlphaComponent(0.1).cgColor
         container.layer?.cornerRadius = Constants.Popup.radius
-        
-        let chartFrame = NSRect(x: 1, y: 0, width: view.frame.width - 2, height: container.frame.height)
-        self.chart = LineChartView(frame: chartFrame, num: self.lineChartHistory, scale: self.lineChartScale, fixedScale: self.lineChartFixedScale)
-        container.addSubview(self.chart!)
-        
-        view.addSubview(separator)
-        view.addSubview(container)
-        
+        self.chartContainer = container
+
+        let chartFrame = NSRect(x: 1, y: 0, width: self.frame.width - 2, height: container.frame.height)
+        let historyChart = GPUUsageHistoryView(frame: chartFrame, duration: TimeInterval(ComputeHistory.seconds))
+        historyChart.autoresizingMask = [.width, .height]
+        self.historyChart = historyChart
+        container.addSubview(historyChart)
+
+        let stockChart = LineChartView(frame: chartFrame, num: self.lineChartHistory, scale: self.lineChartScale,
+                                       fixedScale: self.lineChartFixedScale)
+        self.stockChart = stockChart
+        container.addSubview(stockChart)
+        self.refreshHistoryStyle()
+
+        if self.history.isShown {
+            view.addArrangedSubview(container)
+        }
+
         return view
+    }
+
+    private func historyChanged() {
+        guard let section = self.chartSection, let container = self.chartContainer else { return }
+        if self.history.isShown {
+            if container.superview == nil {
+                section.addArrangedSubview(container)
+            }
+        } else {
+            container.removeFromSuperview()
+            self.historyChart?.clear()
+            self.stockChart?.clear()
+        }
+        self.recalculateHeight()
+    }
+
+    /// Adds a utilization sample from the Compute menu bar chart, which reads the GPU every second
+    /// anyway, so the history fills without the GPU reader running while the popup is closed.
+    public func recordExternalUtilization(_ utilization: Double, at time: TimeInterval) {
+        guard self.history.shouldRecord(visible: self.isShown) else { return }
+        self.externalSampleAt = time
+        self.historyChart?.record(utilization, at: time)
+        self.stockChart?.addValue(utilization)
     }
     
     private func initDetails() -> NSView  {
@@ -146,6 +199,8 @@ internal class Popup: PopupWrapper {
         container.spacing = 0
         
         self.utilizationField = popupRow(container, title: "\(localizedString("Utilization")):", value: "").1
+        self.renderUtilizationField = popupRow(container, title: "\(localizedString("Renderer utilization")):", value: "").1
+        self.tilerUtilizationField = popupRow(container, title: "\(localizedString("Tiler utilization")):", value: "").1
         self.aneField = popupRow(container, title: "\(localizedString("ANE utilization")):", value: "").1
         self.memoryField = popupRow(container, title: "\(localizedString("Memory usage")):", value: "").1
         self.fpsField = popupRow(container, title: "\("FPS"):", value: "").1
@@ -214,17 +269,31 @@ internal class Popup: PopupWrapper {
     
     public func loadCallback(_ value: GPU_Info) {
         self.apply(value, to: self.loadCache, render: self.renderLoad)
-        if let utilization = value.utilization {
-            self.chart?.addValue(utilization)
+        if let utilization = value.utilization, self.history.shouldRecord(visible: self.isShown) {
+            let time = ProcessInfo.processInfo.systemUptime
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                // The Compute menu bar chart already supplies this history.
+                guard time - self.externalSampleAt > 2.5 else { return }
+                self.historyChart?.record(utilization, at: time)
+                self.stockChart?.addValue(utilization)
+            }
         }
     }
     
     private func renderLoad(_ value: GPU_Info) {
+        self.refreshHistoryStyle()
         if let utilization = value.utilization {
             self.usageCircle?.toolTip = "\(localizedString("GPU utilization")): \(Int(utilization.rounded(toPlaces: 2) * 100))%"
             self.usageCircle?.setValue(utilization)
             self.usageCircle?.display()
             self.utilizationField?.stringValue = "\(Int(utilization*100))%"
+        }
+        if let utilization = value.renderUtilization {
+            self.renderUtilizationField?.stringValue = "\(Int(utilization*100))%"
+        }
+        if let utilization = value.tilerUtilization {
+            self.tilerUtilizationField?.stringValue = "\(Int(utilization*100))%"
         }
         if let utilization = value.aneUtilization {
             self.aneCircle?.toolTip = "\(localizedString("ANE utilization")): \(Int(utilization.rounded(toPlaces: 2) * 100))%"
@@ -252,7 +321,17 @@ internal class Popup: PopupWrapper {
             self.fpsField?.stringValue = "\(Int(fps.rounded()))"
         }
         
-        self.chart?.display()
+        self.historyChart?.needsDisplay = true
+        self.stockChart?.display()
+    }
+
+    private func refreshHistoryStyle() {
+        let useStockChart = Store.shared.bool(key: "GPU_popup_stockCharts", defaultValue: false)
+        guard self.activeHistoryStyle != useStockChart else { return }
+        self.activeHistoryStyle = useStockChart
+        self.historyChart?.isHidden = useStockChart
+        self.stockChart?.isHidden = !useStockChart
+        self.historyChart?.clearHover()
     }
     
     // MARK: - Settings
@@ -268,5 +347,90 @@ internal class Popup: PopupWrapper {
         ]))
         
         return view
+    }
+}
+
+private final class GPUUsageHistoryView: NSView {
+    private var graph: Streamgraph
+    private var cursor: CGPoint?
+    private var historyObserver: NSObjectProtocol?
+
+    init(frame: NSRect, duration: TimeInterval) {
+        self.graph = Streamgraph(duration: duration)
+        super.init(frame: frame)
+        self.setAccessibilityLabel(localizedString("GPU utilization history"))
+        self.historyObserver = NotificationCenter.default.addObserver(
+            forName: .computeHistoryChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.setDuration(TimeInterval(ComputeHistory.seconds))
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let historyObserver = self.historyObserver {
+            NotificationCenter.default.removeObserver(historyObserver)
+        }
+    }
+
+    func record(_ utilization: Double, at time: TimeInterval) {
+        guard utilization.isFinite else { return }
+        self.graph.record([min(1, max(0, utilization))], at: time)
+        self.needsDisplay = true
+    }
+
+    func setDuration(_ duration: TimeInterval) {
+        self.graph.setDuration(duration)
+        self.needsDisplay = true
+    }
+
+    func clear() {
+        self.graph.clear()
+        self.needsDisplay = true
+    }
+
+    override func updateTrackingAreas() {
+        self.trackingAreas.forEach { self.removeTrackingArea($0) }
+        self.addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.activeAlways, .mouseEnteredAndExited, .mouseMoved, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+        super.updateTrackingAreas()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        self.mouseMoved(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        self.cursor = self.convert(event.locationInWindow, from: nil)
+        self.needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        self.clearHover()
+    }
+
+    func clearHover() {
+        self.cursor = nil
+        self.needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let plot = self.bounds.insetBy(dx: Constants.Popup.spacing, dy: Constants.Popup.spacing)
+        self.graph.draw(in: plot, colors: [.controlAccentColor], maximum: max(0.1, self.graph.peak * 1.1),
+                        cursor: self.cursor, tooltip: { _, age, utilization in
+            let title = localizedString("GPU")
+            let detail = String(format: "T-%02d: %04.1f%%", locale: Locale.current, Int(age.rounded()), utilization * 100)
+            return (title, detail)
+        })
     }
 }

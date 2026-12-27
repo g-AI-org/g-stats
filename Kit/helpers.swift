@@ -82,6 +82,20 @@ public struct LaunchAtLogin {
         isEnabledLegacy = false
         try? SMAppService.loginItem(identifier: id).unregister()
     }
+
+    #if DEBUG
+    public static func registerLocalInstall() throws -> Bool {
+        if #available(macOS 13, *) {
+            let service = SMAppService.mainApp
+            // Rebind the login item when the previous registration came from another build path.
+            try? service.unregister()
+            try service.register()
+            return service.status == .enabled
+        }
+        isEnabledLegacy = true
+        return isEnabledLegacy
+    }
+    #endif
 }
 
 private protocol DeprecationWarningWorkaround {
@@ -375,7 +389,8 @@ public extension NSBezierPath {
     }
 }
 
-public func separatorView(_ title: String, origin: NSPoint = NSPoint(x: 0, y: 0), width: CGFloat = 0, rightInset: CGFloat = 0) -> NSView {
+public func separatorView(_ title: String, origin: NSPoint = NSPoint(x: 0, y: 0), width: CGFloat = 0, rightInset: CGFloat = 0,
+                          leadingAccessory: NSView? = nil) -> NSView {
     let view: NSView = NSView(frame: NSRect(x: origin.x, y: origin.y, width: width, height: 30))
     view.heightAnchor.constraint(equalToConstant: view.bounds.height).isActive = true
     
@@ -408,11 +423,21 @@ public func separatorView(_ title: String, origin: NSPoint = NSPoint(x: 0, y: 0)
     view.addSubview(rightLine)
     
     let gap: CGFloat = 8
+    if let leadingAccessory {
+        leadingAccessory.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(leadingAccessory)
+        NSLayoutConstraint.activate([
+            leadingAccessory.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            leadingAccessory.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            leftLine.leadingAnchor.constraint(equalTo: leadingAccessory.trailingAnchor, constant: gap)
+        ])
+    } else {
+        leftLine.leadingAnchor.constraint(equalTo: view.leadingAnchor).isActive = true
+    }
     NSLayoutConstraint.activate([
         labelView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
         labelView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
         
-        leftLine.leadingAnchor.constraint(equalTo: view.leadingAnchor),
         leftLine.trailingAnchor.constraint(equalTo: labelView.leadingAnchor, constant: -gap),
         leftLine.centerYAnchor.constraint(equalTo: view.centerYAnchor),
         leftLine.heightAnchor.constraint(equalToConstant: 1),
@@ -718,11 +743,11 @@ public func isNewestVersion(currentVersion: String, latestVersion: String) -> Bo
             return true
         }
         
-        if latest.patch >= current.patch && latest.minor >= current.minor && latest.major >= current.major {
+        if latest.patch > current.patch && latest.minor >= current.minor && latest.major >= current.major {
             return true
         }
-        
-        if latest.beta! > current.beta! && latest.patch >= current.patch && latest.minor >= current.minor && latest.major >= current.major {
+
+        if latest.patch == current.patch && latest.beta! > current.beta! && latest.minor >= current.minor && latest.major >= current.major {
             return true
         }
     }
@@ -1776,6 +1801,7 @@ public class PreferencesRow: NSStackView {
             let field: NSTextField = TextView()
             field.font = NSFont.systemFont(ofSize: 12, weight: .regular)
             field.stringValue = title
+            field.isSelectable = true
             view.addArrangedSubview(field)
         }
         
@@ -1784,6 +1810,7 @@ public class PreferencesRow: NSStackView {
             field.font = NSFont.systemFont(ofSize: 12, weight: .regular)
             field.textColor = .secondaryLabelColor
             field.stringValue = description
+            field.isSelectable = true
             view.addArrangedSubview(field)
             view.addArrangedSubview(NSView())
             view.alignment = .leading
@@ -2525,5 +2552,35 @@ public struct UserContext {
             }
         }
         return CFPreferencesCopyAppValue("NSStatusItem Visible FocusModes" as CFString, "com.apple.controlcenter" as CFString) as? Bool ?? false
+    }
+}
+
+// MARK: - Processes
+
+/// Process facts read from the kernel, without spawning a tool. Resource usage is readable only for
+/// the user's own processes.
+public enum LocalProcesses {
+    public static func pids() -> [pid_t] {
+        let estimate = Int(proc_listallpids(nil, 0))
+        guard estimate > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: estimate + 32)
+        let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
+        return pids.prefix(max(0, count)).filter { $0 > 0 }
+    }
+    
+    public static func usage(_ pid: pid_t) -> rusage_info_v4? {
+        var info = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        return result == 0 ? info : nil
+    }
+    
+    public static func name(_ pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 128)
+        guard proc_name(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(cString: buffer)
     }
 }

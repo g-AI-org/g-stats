@@ -93,6 +93,11 @@ public class RAM: Module {
         }
         return color.additional as! NSColor
     }
+    private var freeColor: NSColor {
+        let fallback = SColor.lightGray
+        let key = Store.shared.string(key: "\(self.config.name)_freeColor", defaultValue: fallback.key)
+        return SColor.fromString(key, defaultValue: fallback).additional as? NSColor ?? .lightGray
+    }
     
     private var textValue: String {
         Store.shared.string(key: "\(self.name)_textWidgetValue", defaultValue: "$mem.used/$mem.total ($pressure.value)")
@@ -169,6 +174,12 @@ public class RAM: Module {
             case let widget as LineChart:
                 widget.setValue(value.usage)
                 widget.setPressure(value.pressure.value)
+            case let widget as MemoryStreamgraphWidget:
+                widget.setValues([
+                    ColorValue(value.app, color: self.appColor),
+                    ColorValue(value.wired, color: self.wiredColor),
+                    ColorValue(value.compressed, color: self.compressedColor)
+                ], free: ColorValue(value.free, color: self.freeColor), total: value.total)
             case let widget as BarChart:
                 if self.splitValueState {
                     widget.setValue([[
@@ -185,7 +196,8 @@ public class RAM: Module {
                 widget.setValue([
                     ColorValue(value.app/total, color: self.appColor),
                     ColorValue(value.wired/total, color: self.wiredColor),
-                    ColorValue(value.compressed/total, color: self.compressedColor)
+                    ColorValue(value.compressed/total, color: self.compressedColor),
+                    ColorValue(max(0, value.free)/total, color: self.freeColor)
                 ])
             case let widget as MemoryWidget:
                 let free = Units(bytes: Int64(value.free)).getReadableMemory(style: .memory)

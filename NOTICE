@@ -1,0 +1,13 @@
+g-stats is distributed under the GNU Affero General Public License, version 3 only.
+See LICENSE. The program comes with no warranty as described in that license.
+You may redistribute it under the terms of that license.
+
+Source and build instructions: https://github.com/g-AI-org/g-stats
+
+g-stats is a modified fork of Stats by Serhiy Mytrovtsiy. The original
+Stats copyright and MIT permission notice are in LICENSES/Stats-MIT.txt.
+The upstream base is https://github.com/exelban/stats/commit/cb9317e228dae415e06cffbdeed734b46f50592e.
+
+Bundled LevelDB and Snappy have their own copyright and BSD license notices.
+See Kit/lldb/LICENSE.txt and Kit/lldb/Snappy-LICENSE.txt in the source tree,
+or LICENSE.txt and Snappy-LICENSE.txt in the app resources.

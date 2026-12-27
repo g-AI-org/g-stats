@@ -84,7 +84,26 @@ public class Battery: Module {
     private var timeFormat: String {
         Store.shared.string(key: "\(self.name)_timeFormat", defaultValue: "short")
     }
-    
+
+    /// Readings that change between power-change notifications. A text widget that shows one of
+    /// them needs the timer to stay live.
+    private static let liveTextValues = [
+        "$battery.power", "$battery.current", "$battery.voltage", "$battery.temperature",
+        "$adapter.power", "$adapter.voltage", "$adapter.current",
+        "$charging.current", "$charging.voltage"
+    ]
+
+    /// Whether the usage timer keeps running while the popup is closed. Otherwise macOS power-change
+    /// notifications update the widgets.
+    private var pollsWhileClosed: Bool {
+        if Store.shared.string(key: "\(self.name)_closedUpdates", defaultValue: BatteryClosedUpdates.events) == BatteryClosedUpdates.interval {
+            return true
+        }
+        guard self.menuBar.widgets.contains(where: { $0.isActive && $0.type == .text }) else { return false }
+        let text = self.textValue
+        return Self.liveTextValues.contains(where: { text.contains($0) })
+    }
+
     public init() {
         self.settingsView = Settings(.battery)
         self.popupView = Popup(.battery)
@@ -102,6 +121,9 @@ public class Battery: Module {
         
         self.usageReader = UsageReader(.battery) { [weak self] value in
             self?.usageCallback(value)
+        }
+        self.usageReader?.demand = { [weak self] in
+            self?.pollsWhileClosed ?? false
         }
         self.processReader = ProcessReader(.battery) { [weak self] value in
             if let list = value {

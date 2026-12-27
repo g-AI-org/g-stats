@@ -25,6 +25,8 @@ CFStringRef IOReportChannelGetGroup(CFDictionaryRef a);
 CFStringRef IOReportChannelGetSubGroup(CFDictionaryRef a);
 CFStringRef IOReportChannelGetChannelName(CFDictionaryRef a);
 CFStringRef IOReportChannelGetUnitLabel(CFDictionaryRef a);
+int32_t IOReportChannelGetFormat(CFDictionaryRef a);
+int64_t IOReportSimpleGetIntegerValue(CFDictionaryRef a, int32_t b);
 int32_t IOReportStateGetCount(CFDictionaryRef a);
 CFStringRef IOReportStateGetNameForIndex(CFDictionaryRef a, int32_t b);
 int64_t IOReportStateGetResidency(CFDictionaryRef a, int32_t b);

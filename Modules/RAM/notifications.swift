@@ -108,7 +108,11 @@ class Notifications: NotificationsWrapper {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
+
+    override var watchesAnything: Bool {
+        self.totalState || self.freeState || self.pressureState || self.swapState
+    }
+
     internal func loadCallback(_ value: RAM_Usage) {
         let title = localizedString("RAM utilization threshold")
         

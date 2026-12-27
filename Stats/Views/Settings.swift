@@ -17,6 +17,12 @@ public extension NSToolbarItem.Identifier {
     static let previewButton = NSToolbarItem.Identifier("previewButton")
 }
 
+private enum SettingsPage {
+    static let general = "General"
+    static let compute = "CPU+GPU"
+    static let computeModules = ["CPU", "GPU"]
+}
+
 class SettingsWindow: NSWindow, NSWindowDelegate, NSToolbarDelegate {
     private static let size: CGSize = CGSize(width: 720, height: 480)
     private static let frameAutosaveName = "eu.exelban.Stats.Settings.WindowFrame"
@@ -31,8 +37,20 @@ class SettingsWindow: NSWindow, NSWindowDelegate, NSToolbarDelegate {
     
     private var toggleButton: NSControl? = nil
     private var activeModuleName: String? = nil
+    private var activePage = ""
     private var visibleModuleName: String? = nil
-    private var settingsPreviewButton: NSView? = nil
+    private var settingsPreviewButton: SettingsPreviewButton? = nil
+
+    private let computeModules = SettingsPage.computeModules.compactMap { name in
+        modules.first { $0.available && $0.name == name }
+    }
+    private var selectedComputeModule: String?
+    private lazy var computeSelector = NSSegmentedControl(
+        labels: self.computeModules.map { localizedString($0.name) },
+        trackingMode: .selectOne,
+        target: self,
+        action: #selector(self.selectComputeModule(_:))
+    )
     
     init() {
         super.init(
@@ -96,7 +114,7 @@ class SettingsWindow: NSWindow, NSWindowDelegate, NSToolbarDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(externalModuleToggle), name: .toggleModule, object: nil)
         
         self.sidebarView.setModules(modules)
-        self.sidebarView.openMenu("Dashboard")
+        self.openPage("Dashboard")
     }
     
     deinit {
@@ -155,8 +173,10 @@ class SettingsWindow: NSWindow, NSWindowDelegate, NSToolbarDelegate {
         switch itemIdentifier {
         case .previewButton:
             let button = SettingsPreviewButton { [weak self] in
-                guard let moduleName = self?.activeModuleName else { return }
+                guard let self, let moduleName = self.activeModuleName else { return }
                 NotificationCenter.default.post(name: .togglePreview, object: nil, userInfo: ["module": moduleName])
+                let module = modules.first { $0.name == moduleName }
+                self.settingsPreviewButton?.setShowingSettings(module?.window?.isShowingSettings == true)
             }
             self.settingsPreviewButton = button
             
@@ -198,45 +218,87 @@ class SettingsWindow: NSWindow, NSWindowDelegate, NSToolbarDelegate {
         NSApp.activate(ignoringOtherApps: true)
         self.makeKeyAndOrderFront(nil)
         
-        if var name = module {
-            if name == "Combined modules" { name = "Dashboard" }
-            self.sidebarView.openMenu(name)
+        if let name = module {
+            self.openPage(name == "Combined modules" ? "Dashboard" : name)
         }
         self.updateReaderVisibility()
     }
     
     @objc private func menuCallback(_ notification: Notification) {
-        if let title = notification.userInfo?["module"] as? String {
-            var view: NSView = NSView()
-            if let detectedModule = modules.first(where: { $0.config.name == title }) {
-                if let v = detectedModule.window {
-                    view = v
-                }
-                self.activeModuleName = detectedModule.config.name
-                toggleNSControlState(self.toggleButton, state: detectedModule.enabled ? .on : .off)
-                self.toggleButton?.isHidden = false
-                self.settingsPreviewButton?.isHidden = !detectedModule.config.hasPreview
-            } else if title == "Dashboard" {
-                self.activeModuleName = nil
-                view = self.dashboard
-                self.toggleButton?.isHidden = true
-                self.settingsPreviewButton?.isHidden = true
-            } else if title == "Settings" {
-                self.activeModuleName = nil
-                self.settings.viewWillAppear()
-                view = self.settings
-                self.toggleButton?.isHidden = true
-                self.settingsPreviewButton?.isHidden = true
-            }
-            
-            self.title = localizedString(title)
-            
-            self.mainView.setView(view)
-            self.sidebarView.openMenu(title)
-            self.updateReaderVisibility()
+        guard let requestedPage = notification.userInfo?["module"] as? String else { return }
+        let page = requestedPage == "Settings" ? SettingsPage.general : requestedPage
+        let isCompute = page == SettingsPage.compute || SettingsPage.computeModules.contains(page)
+        let module: Module?
+        if isCompute {
+            let name = page == SettingsPage.compute ? self.selectedComputeModule : page
+            module = self.computeModules.first { $0.name == name } ?? self.computeModules.first
+        } else {
+            module = modules.first { $0.available && $0.name == page }
         }
+
+        let view: NSView
+        var selector: NSSegmentedControl?
+        if let module, let moduleView = module.window {
+            view = moduleView
+            if isCompute {
+                self.selectedComputeModule = module.name
+                if self.computeModules.count > 1 {
+                    self.computeSelector.selectedSegment = self.computeModules.firstIndex { $0.name == module.name } ?? 0
+                    selector = self.computeSelector
+                }
+            }
+        } else if page == "Dashboard" {
+            view = self.dashboard
+        } else if page == SettingsPage.general {
+            self.settings.viewWillAppear()
+            view = self.settings
+        } else if page == "Storage" {
+            view = SystemManagerStorageView.shared
+        } else {
+            return
+        }
+
+        self.activeModuleName = module?.name
+        if let module {
+            toggleNSControlState(self.toggleButton, state: module.enabled ? .on : .off)
+        }
+        self.toggleButton?.isHidden = module == nil
+        self.settingsPreviewButton?.isHidden = module?.config.hasPreview != true
+        self.settingsPreviewButton?.setShowingSettings(module?.window?.isShowingSettings == true)
+
+        let title = isCompute ? SettingsPage.compute : page
+        self.activePage = title
+        self.title = localizedString(title)
+        self.mainView.setView(view, selector: selector)
+        self.sidebarView.selectMenu(title)
+        self.updateReaderVisibility()
     }
-    
+
+    private func openPage(_ page: String) {
+        NotificationCenter.default.post(name: .openModuleSettings, object: nil, userInfo: ["module": page])
+    }
+
+    #if DEBUG
+    func hilSnapshot() -> (String, [String]) {
+        guard self.isVisible, let content = self.contentView else { return ("", []) }
+        content.layoutSubtreeIfNeeded()
+        let visibleBounds = content.convert(content.bounds, to: nil)
+        func visibleControls(in view: NSView) -> [String] {
+            guard !view.isHidden, view.convert(view.bounds, to: nil).intersects(visibleBounds) else { return [] }
+            if (view is NSSegmentedControl || view is PreferencesSection), let label = view.accessibilityLabel() {
+                return [label]
+            }
+            return view.subviews.flatMap(visibleControls(in:))
+        }
+        return (self.activePage, visibleControls(in: self.mainView))
+    }
+    #endif
+
+    @objc private func selectComputeModule(_ sender: NSSegmentedControl) {
+        guard self.computeModules.indices.contains(sender.selectedSegment) else { return }
+        self.openPage(self.computeModules[sender.selectedSegment].name)
+    }
+
     @objc private func toggleEnable(_ sender: NSControl) {
         guard let moduleName = self.activeModuleName else { return }
         NotificationCenter.default.post(name: .toggleModule, object: nil, userInfo: ["module": moduleName, "state": controlState(sender)])
@@ -265,7 +327,7 @@ class SettingsWindow: NSWindow, NSWindowDelegate, NSToolbarDelegate {
 // MARK: - MainView
 
 private class MainView: NSView {
-    fileprivate let container: NSStackView = NSStackView()
+    private let container = NSView()
     
     private let background: NSVisualEffectView = {
         let view = NSVisualEffectView(frame: NSRect.zero)
@@ -306,14 +368,30 @@ private class MainView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
     
-    fileprivate func setView(_ view: NSView) {
+    fileprivate func setView(_ view: NSView, selector: NSSegmentedControl?) {
+        guard view.superview !== self.container else { return }
         self.container.subviews.forEach{ $0.removeFromSuperview() }
-        self.container.addArrangedSubview(view)
-        
+        view.translatesAutoresizingMaskIntoConstraints = false
+        self.container.addSubview(view)
+
+        let margin = Constants.Settings.margin
+        let top: NSLayoutConstraint
+        if let selector {
+            selector.translatesAutoresizingMaskIntoConstraints = false
+            self.container.addSubview(selector)
+            NSLayoutConstraint.activate([
+                selector.centerXAnchor.constraint(equalTo: self.container.centerXAnchor),
+                selector.topAnchor.constraint(equalTo: self.container.topAnchor, constant: margin)
+            ])
+            top = view.topAnchor.constraint(equalTo: selector.bottomAnchor, constant: margin)
+        } else {
+            top = view.topAnchor.constraint(equalTo: self.container.topAnchor)
+        }
+
         NSLayoutConstraint.activate([
-            view.leftAnchor.constraint(equalTo: self.container.leftAnchor),
-            view.rightAnchor.constraint(equalTo: self.container.rightAnchor),
-            view.topAnchor.constraint(equalTo: self.container.topAnchor),
+            view.leadingAnchor.constraint(equalTo: self.container.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: self.container.trailingAnchor),
+            top,
             view.bottomAnchor.constraint(equalTo: self.container.bottomAnchor)
         ])
     }
@@ -354,6 +432,8 @@ private class SidebarView: NSStackView {
         spacer.heightAnchor.constraint(equalToConstant: 10).isActive = true
         
         self.scrollView.stackView.addArrangedSubview(MenuItem(icon: self.dashboardIcon, title: "Dashboard"))
+        self.scrollView.stackView.addArrangedSubview(MenuItem(icon: NSImage(systemSymbolName: "externaldrive", accessibilityDescription: nil), title: "Storage"))
+        self.scrollView.stackView.addArrangedSubview(MenuItem(icon: self.settingsIcon, title: SettingsPage.general))
         self.scrollView.stackView.addArrangedSubview(spacer)
         
         self.supportPopover.behavior = .transient
@@ -389,23 +469,22 @@ private class SidebarView: NSStackView {
         fatalError("init(coder:) has not been implemented")
     }
     
-    fileprivate func openMenu(_ title: String) {
-        self.scrollView.stackView.subviews.forEach({ (m: NSView) in
-            if let menu = m as? MenuItem {
-                if menu.title == title {
-                    menu.activate()
-                } else {
-                    menu.reset()
-                }
-            }
-        })
+    fileprivate func selectMenu(_ title: String) {
+        for case let item as MenuItem in self.scrollView.stackView.arrangedSubviews {
+            item.setSelected(item.title == title)
+        }
     }
     
     fileprivate func setModules(_ list: [Module]) {
-        list.reversed().forEach { (m: Module) in
-            if !m.available { return }
-            let menu: NSView = MenuItem(icon: m.config.icon, title: m.config.name)
-            self.scrollView.stackView.insertArrangedSubview(menu, at: 2)
+        var addedCompute = false
+        for module in list where module.available {
+            let isCompute = SettingsPage.computeModules.contains(module.name)
+            if isCompute {
+                guard !addedCompute else { continue }
+                addedCompute = true
+            }
+            let title = isCompute ? SettingsPage.compute : module.name
+            self.scrollView.stackView.addArrangedSubview(MenuItem(icon: module.config.icon, title: title))
         }
     }
     
@@ -470,7 +549,7 @@ private class SidebarView: NSStackView {
     }
     
     @objc private func openSettings() {
-        NotificationCenter.default.post(name: .openModuleSettings, object: nil, userInfo: ["module": "Settings"])
+        NotificationCenter.default.post(name: .openModuleSettings, object: nil, userInfo: ["module": SettingsPage.general])
     }
     
     @objc private func reportBug() {
@@ -514,7 +593,7 @@ private class MenuItem: NSView {
         self.layer?.cornerRadius = 5
         
         var toolTip = ""
-        if title == "Settings" {
+        if title == SettingsPage.general {
             toolTip = localizedString("Open application settings")
         } else if title == "Dashboard" {
             toolTip = localizedString("Open dashboard")
@@ -551,25 +630,16 @@ private class MenuItem: NSView {
     }
     
     override func mouseDown(with: NSEvent) {
-        self.activate()
-    }
-    
-    fileprivate func activate() {
         guard !self.active else { return }
-        self.active = true
-        
         NotificationCenter.default.post(name: .openModuleSettings, object: nil, userInfo: ["module": self.title])
-        
-        self.layer?.backgroundColor = NSColor.selectedContentBackgroundColor.cgColor
-        self.imageView?.contentTintColor = .white
-        self.titleView?.textColor = .white
     }
-    
-    fileprivate func reset() {
-        self.layer?.backgroundColor = .clear
-        self.imageView?.contentTintColor = .labelColor
-        self.titleView?.textColor = .labelColor
-        self.active = false
+
+    fileprivate func setSelected(_ selected: Bool) {
+        self.active = selected
+        self.layer?.backgroundColor = selected ? NSColor.selectedContentBackgroundColor.cgColor : .clear
+        let color: NSColor = selected ? .white : .labelColor
+        self.imageView?.contentTintColor = color
+        self.titleView?.textColor = color
     }
 }
 
@@ -580,7 +650,6 @@ private class SettingsPreviewButton: NSStackView {
     private var previewIcon: NSImage { iconFromSymbol(name: "command", scale: .large) }
     
     private var button: NSButton? = nil
-    private var isSettingsEnabled: Bool = false
     
     fileprivate init(callback: @escaping () -> Void) {
         self.callback = callback
@@ -618,17 +687,11 @@ private class SettingsPreviewButton: NSStackView {
     }
     
     @objc private func action() {
-        guard let button = self.button else { return }
         self.callback()
-        
-        self.isSettingsEnabled = !self.isSettingsEnabled
-        
-        if self.isSettingsEnabled {
-            button.image = self.previewIcon
-            button.toolTip = localizedString("Close module settings")
-        } else {
-            button.image = self.settingsIcon
-            button.toolTip = localizedString("Open module settings")
-        }
+    }
+
+    fileprivate func setShowingSettings(_ showing: Bool) {
+        self.button?.image = showing ? self.previewIcon : self.settingsIcon
+        self.button?.toolTip = localizedString(showing ? "Close module settings" : "Open module settings")
     }
 }

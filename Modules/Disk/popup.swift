@@ -45,6 +45,10 @@ internal class Popup: PopupWrapper {
     private var processes: ProcessesView? = nil
     private var processesView: NSView? = nil
     
+    public private(set) lazy var activityHistory = HistoryRecording(module: self.title, key: "activity")
+    override var historyRecordings: [HistoryRecording] { [self.activityHistory] }
+    private let activityCache = PopupCache<Disks>()
+    
     private let settingsSection = PreferencesSection(title: localizedString("Drives"))
     private var lastList: [String] = []
     private var smartValues: [String: smart_t] = [:]
@@ -61,6 +65,9 @@ internal class Popup: PopupWrapper {
         self.distribution = .fill
         self.spacing = 0
         
+        self.addArrangedSubview(HistoryHeader(title: localizedString("Activity history"), history: self.activityHistory) { [weak self] _ in
+            self?.activityHistoryChanged()
+        })
         self.addArrangedSubview(self.disks)
         self.addArrangedSubview(self.initProcesses())
         
@@ -72,10 +79,10 @@ internal class Popup: PopupWrapper {
     }
     
     private func recalculateHeight() {
-        var h: CGFloat = 0
+        var h: CGFloat = Constants.Popup.separatorHeight
         h += self.disks.subviews.map({ $0.frame.height + self.disks.spacing }).reduce(0, +) - self.disks.spacing
         h += self.processesHeight
-        if h > 0 && self.frame.size.height != h {
+        if h > Constants.Popup.separatorHeight && self.frame.size.height != h {
             self.setFrameSize(NSSize(width: self.frame.width, height: h))
             self.sizeCallback?(self.frame.size)
         }
@@ -106,6 +113,13 @@ internal class Popup: PopupWrapper {
     
     public override func appear() {
         self.disks.subviews.compactMap { $0 as? DiskView }.forEach { $0.appear() }
+        self.replay(self.activityCache, render: self.renderActivity)
+    }
+    
+    private func activityHistoryChanged() {
+        let shown = self.activityHistory.isShown
+        self.disks.subviews.compactMap { $0 as? DiskView }.forEach { $0.setChartVisible(shown) }
+        self.recalculateHeight()
     }
     
     internal func capacityCallback(_ value: Disks) {
@@ -149,6 +163,7 @@ internal class Popup: PopupWrapper {
                 let view = DiskView(
                     width: Constants.Popup.width,
                     drive: drive,
+                    chartVisible: self.activityHistory.isShown,
                     resize: self.recalculateHeight
                 )
                 self.disks.addArrangedSubview(view)
@@ -159,12 +174,28 @@ internal class Popup: PopupWrapper {
         }
     }
     
+    /// Called on the reader's thread. The charts record only while the history wants new values, and
+    /// the numbers are drawn only while the popup is visible.
     internal func activityCallback(_ value: Disks) {
-        let views = self.disks.subviews.filter{ $0 is DiskView }.map{ $0 as! DiskView }
-        value.reversed().forEach { (drive: drive) in
-            if let view = views.first(where: { $0.uuid == drive.uuid }) {
-                view.updateStats(stats: drive.activity)
+        if self.activityHistory.shouldRecord(visible: self.isShown) {
+            DispatchQueue.main.async { [weak self] in
+                self?.recordActivity(value)
             }
+        }
+        self.apply(value, to: self.activityCache, render: self.renderActivity)
+    }
+    
+    private func recordActivity(_ value: Disks) {
+        let views = self.disks.subviews.compactMap { $0 as? DiskView }
+        value.reversed().forEach { (drive: drive) in
+            views.first(where: { $0.uuid == drive.uuid })?.recordActivity(drive.activity)
+        }
+    }
+    
+    private func renderActivity(_ value: Disks) {
+        let views = self.disks.subviews.compactMap { $0 as? DiskView }
+        value.reversed().forEach { (drive: drive) in
+            views.first(where: { $0.uuid == drive.uuid })?.updateStats(stats: drive.activity)
         }
     }
     
@@ -324,7 +355,7 @@ internal class DiskView: NSStackView {
         SColor.fromString(Store.shared.string(key: "\(ModuleType.disk.stringValue)_mainColor", defaultValue: SColor.secondBlue.key)).additional as! NSColor
     }
     
-    init(width: CGFloat, drive d: drive, resize: @escaping () -> Void) {
+    init(width: CGFloat, drive d: drive, chartVisible: Bool, resize: @escaping () -> Void) {
         self.sizeCallback = resize
         self.uuid = d.uuid
         self.name = d.mediaName
@@ -333,6 +364,7 @@ internal class DiskView: NSStackView {
         let innerWidth: CGFloat = width - (Constants.Popup.margins * 2)
         self.nameView = NameView(width: innerWidth, uuid: d.uuid, name: d.mediaName, path: d.path)
         self.chartView = ChartView(width: innerWidth)
+        self.chartView.setChartVisible(chartVisible)
         self.barView = BarChartView(frame: NSRect(x: 0, y: 0, width: innerWidth, height: 8), horizontal: true)
         self.barView.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
         self.barView.heightAnchor.constraint(equalToConstant: 8).isActive = true
@@ -396,6 +428,12 @@ internal class DiskView: NSStackView {
     public func updateStats(stats: stats) {
         self.chartView.update(read: stats.read, write: stats.write)
         self.detailsView.update(stats: stats)
+    }
+    public func recordActivity(_ stats: stats) {
+        self.chartView.record(read: stats.read, write: stats.write)
+    }
+    public func setChartVisible(_ visible: Bool) {
+        self.chartView.setChartVisible(visible)
     }
     public func setChartColor(read: NSColor? = nil, write: NSColor? = nil) {
         self.chartView.setColors(read: read, write: write)
@@ -568,8 +606,20 @@ internal class ChartView: NSStackView {
     }
     
     public func update(read: Int64, write: Int64) {
-        self.chart?.addValue(upload: Double(write), download: Double(read))
         self.cache.apply((read, write), visible: self.window?.isVisible ?? false, render: self.renderActivity)
+    }
+    
+    public func record(read: Int64, write: Int64) {
+        guard let chart = self.chart, !chart.isHidden else { return }
+        chart.addValue(upload: Double(write), download: Double(read))
+    }
+    
+    public func setChartVisible(_ visible: Bool) {
+        guard let chart = self.chart, chart.isHidden == visible else { return }
+        chart.isHidden = !visible
+        if !visible {
+            chart.clear()
+        }
     }
     
     private func renderActivity(_ value: (read: Int64?, write: Int64?)) {

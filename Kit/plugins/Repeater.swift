@@ -11,66 +11,39 @@
 
 import Foundation
 
-private enum RepeaterState {
-    case paused
-    case running
-}
-
+/// A periodic task on the shared `TickClock`, so every reader wakes on the same second boundary.
 internal class Repeater {
-    private var callback: (() -> Void)
-    private var state: RepeaterState = .paused
-    
-    private var timer: DispatchSourceTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "eu.exelban.Stats.Repeater", qos: .default))
-    
+    private let subscription: TickClock.Subscription
+
     internal init(seconds: Int, callback: @escaping (() -> Void)) {
-        self.callback = callback
-        self.setupTimer(seconds)
+        self.subscription = TickClock.shared.subscribe(interval: seconds, label: "eu.exelban.Stats.Repeater", handler: callback)
     }
-    
+
     deinit {
-        self.timer.setEventHandler {}
-        self.timer.cancel()
-        if self.state == .paused {
-            self.timer.resume()
-            self.state = .running
-        }
+        self.subscription.pause()
     }
-    
-    private func setupTimer(_ interval: Int) {
-        self.timer.schedule(
-            deadline: DispatchTime.now() + Double(interval),
-            repeating: .seconds(interval),
-            leeway: .milliseconds(200)
-        )
-        self.timer.setEventHandler { [weak self] in
-            self?.callback()
-        }
-    }
-    
+
     internal func start() {
-        guard self.state == .paused else { return }
-        
-        self.timer.resume()
-        self.state = .running
+        self.subscription.start()
     }
-    
+
     internal func pause() {
-        guard self.state == .running else { return }
-        
-        self.timer.suspend()
-        self.state = .paused
+        self.subscription.pause()
     }
-    
+
+    internal func fireNow() {
+        self.subscription.fireNow()
+    }
+
     internal func reset(seconds: Int, restart: Bool = false) {
-        if self.state == .running {
-            self.pause()
-        }
-        
-        self.setupTimer(seconds)
-        
+        self.subscription.pause()
+        self.subscription.setInterval(seconds)
+
         if restart {
-            self.callback()
+            // The restart read runs on the task's own queue, not on the caller's (often the main)
+            // thread, so it neither blocks the UI nor overlaps a read that is still running.
             self.start()
+            self.fireNow()
         }
     }
 }
